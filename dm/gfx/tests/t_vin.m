@@ -26,7 +26,9 @@ static const fmt_t F[] = {
     { "Half2", MTLVertexFormatHalf2, CF, 2, 4, K_HALF }, { "Half4", MTLVertexFormatHalf4, CF, 4, 8, K_HALF }, { "UChar4Normalized", MTLVertexFormatUChar4Normalized, CF, 4, 4, K_UN8 },
     { "Char2Normalized", MTLVertexFormatChar2Normalized, CF, 2, 2, K_SN8 }, { "UShort2Normalized", MTLVertexFormatUShort2Normalized, CF, 2, 4, K_UN16 },
     { "Short4Normalized", MTLVertexFormatShort4Normalized, CF, 4, 8, K_SN16 }, { "UInt1010102Normalized", MTLVertexFormatUInt1010102Normalized, CF, 4, 4, K_1010102 },
+#if defined(__MAC_14_0) || defined(__IPHONE_17_0)
     { "FloatRG11B10", MTLVertexFormatFloatRG11B10, CF, 3, 4, K_11_11_10 },
+#endif
     { "UChar4", MTLVertexFormatUChar4, CU, 4, 4, K_U8 }, { "UShort2", MTLVertexFormatUShort2, CU, 2, 4, K_U16 },
     { "Char4", MTLVertexFormatChar4, CI, 4, 4, K_I8 }, { "Short2", MTLVertexFormatShort2, CI, 2, 4, K_I16 }, { "Short4", MTLVertexFormatShort4, CI, 4, 8, K_I16 },
 };

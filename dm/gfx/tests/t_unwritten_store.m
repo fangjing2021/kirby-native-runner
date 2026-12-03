@@ -13,7 +13,7 @@ static tex_t color = {.magic=MAGIC('T','E','X',0), .serial=99501};
 static tex_t depth = {.magic=MAGIC('T','E','X',0), .serial=99502};
 static prog_t program = {.serial=99503};
 static void seed(void) {
-    MTL4RenderPassDescriptor *p=[MTL4RenderPassDescriptor new];
+    MTLRenderPassDescriptor *p=dm_rp_new();
     p.colorAttachments[0].texture=tex_mtl(&color);
     p.colorAttachments[0].loadAction=MTLLoadActionClear;
     p.colorAttachments[0].storeAction=MTLStoreActionStore;

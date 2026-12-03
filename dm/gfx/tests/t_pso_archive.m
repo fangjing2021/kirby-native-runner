@@ -20,6 +20,7 @@ static size_t archive_confstr(int name, char *buffer, size_t length) {
 }
 #define confstr archive_confstr
 #include "../nvn/nvn_mtl.m"
+#if DM_HAVE_MTL4_SDK
 static void archive_cache_cleanup(void) {
     [NSFileManager.defaultManager removeItemAtPath:@(archive_cache_root) error:nil];
 }
@@ -697,3 +698,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     printf("t_pso_archive: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }
+#else
+int main(void) { printf("t_pso_archive: skipped (no Metal 4 SDK)\n"); return 0; }
+#endif

@@ -1,40 +1,31 @@
 #pragma once
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#if __has_include(<MetalFX/MetalFX.h>)
+#import <MetalFX/MetalFX.h>
+#endif
 
-typedef NS_OPTIONS(NSUInteger, MTLStages) {
-    MTLStageVertex   = (1UL << 0),
-    MTLStageMesh     = (1UL << 1),
-    MTLStageFragment = (1UL << 2),
-    MTLStageDispatch = (1UL << 3),
-    MTLStageBlit     = (1UL << 4),
-    MTLStageAll      = 0xFFFFFFFF,
-};
-typedef uint64_t MTLGPUAddress;
+#if defined(__IPHONE_26_0) || defined(__MAC_26_0)
+#define DM_HAVE_MTL4_SDK 1
+#else
+#define DM_HAVE_MTL4_SDK 0
+#endif
 
-@class MTL4CommandQueueDescriptor;
-@class MTL4CommandAllocatorDescriptor;
-@class MTL4ArgumentTableDescriptor;
-@class MTL4LibraryDescriptor;
-@class MTL4CommitOptions;
-@class MTL4CounterHeapDescriptor;
-@class MTL4LibraryFunctionDescriptor;
-@class MTL4SpecializedFunctionDescriptor;
-@class MTL4CompilerDescriptor;
-@class MTL4PipelineDescriptor;
-@class MTL4PipelineDataSetSerializerDescriptor;
-@protocol MTL4Archive;
+#if defined(__IPHONE_18_0) || defined(__MAC_15_0)
+#define DM_HAVE_RESIDENCY_SDK 1
+#else
+#define DM_HAVE_RESIDENCY_SDK 0
+#endif
 
-@protocol MTL4CommandEncoder <NSObject>
-- (void)endEncoding;
-- (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis;
-- (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis;
-- (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis;
-- (void)setLabel:(NSString *)label;
-@end
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-@protocol MTLTexture;
-@protocol MTLSamplerState;
+// Runtime Metal backend selector: 0 = Native Metal 4, 1 = Metal 3 Compatibility.
+int dm_mtl3_mode(void);
+void dm_set_mtl3_mode(int mtl3);
+
+// Texture/sampler RID lookup & GPU virtual-address lookup used in Metal 3 mode.
 void mtl_register_texture(id<MTLTexture> tex);
 void mtl_register_sampler(id<MTLSamplerState> samp);
 id<MTLTexture> mtl_lookup_texture(uint64_t rid);
@@ -44,228 +35,52 @@ id<MTLSamplerState> mtl_lookup_sampler_by_sid(uint32_t sid);
 int mtl_gpu_to_buf(uint64_t gpu_addr, uint64_t len, void **buf, uint64_t *off);
 void mtl_compat_tag_encoder(id enc, id cb);
 
-@protocol MTL4ArgumentTable <NSObject>
-- (void)setAddress:(uint64_t)address atIndex:(NSUInteger)index;
-- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
-- (void)setTexture:(MTLResourceID)texture atIndex:(NSUInteger)index;
-- (void)setSamplerState:(MTLResourceID)sampler atIndex:(NSUInteger)index;
-@end
+#ifdef __cplusplus
+}
+#endif
 
-@interface DmCompatArgumentTable : NSObject <MTL4ArgumentTable>
-- (void)setAddress:(uint64_t)address atIndex:(NSUInteger)index;
-- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
-- (void)setTexture:(MTLResourceID)texture atIndex:(NSUInteger)index;
-- (void)setSamplerState:(MTLResourceID)sampler atIndex:(NSUInteger)index;
-- (void)bindToRenderEncoder:(id)encoder stages:(MTLRenderStages)stages;
-- (void)bindToComputeEncoder:(id)encoder;
-- (void)applyToIndex:(NSUInteger)index;
-- (void)applyTextureToIndex:(NSUInteger)index;
-- (void)applySamplerToIndex:(NSUInteger)index;
-- (void)applyAllToEncoder:(id)encoder;
-- (void)applyDirtyToEncoder:(id)encoder;
-+ (void)notifyEncoderEnded:(id)encoder;
-+ (void)ensureArgsForEncoder:(id)encoder;
-@end
-
-@protocol MTL4ComputeCommandEncoder <MTLComputeCommandEncoder, MTL4CommandEncoder>
-- (void)setArgumentTable:(id<MTL4ArgumentTable>)table;
-- (void)dispatchThreadgroupsWithIndirectBuffer:(uint64_t)indirectBuffer threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity intoHeap:(id)heap atIndex:(NSUInteger)index;
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset size:(NSUInteger)size;
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin;
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin options:(NSUInteger)options;
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage;
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(NSUInteger)options;
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin;
-- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value;
-@end
-
-@interface DmCompatComputeBlitEncoder : NSObject <MTL4ComputeCommandEncoder>
-- (instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)cb;
-@end
-
-@protocol MTL4RenderCommandEncoder <MTLRenderCommandEncoder, MTL4CommandEncoder>
-- (void)setArgumentTable:(id<MTL4ArgumentTable>)table atStages:(MTLRenderStages)stages;
-- (void)drawMeshThreadgroupsWithIndirectBuffer:(uint64_t)indirectBuffer threadsPerObjectThreadgroup:(MTLSize)threadsPerObject threadsPerMeshThreadgroup:(MTLSize)threadsPerMesh;
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(uint64_t)indirectBuffer;
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(uint64_t)indexBuffer indexBufferLength:(NSUInteger)indexBufferLength instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance;
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(uint64_t)indexBuffer indexBufferLength:(NSUInteger)indexBufferLength indirectBuffer:(uint64_t)indirectBuffer;
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity afterStage:(MTLRenderStages)stage intoHeap:(id)heap atIndex:(NSUInteger)index;
-- (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex;
-- (void)setDepthStoreAction:(MTLStoreAction)storeAction;
-- (void)setStencilStoreAction:(MTLStoreAction)storeAction;
-@end
-
-@protocol MTL4CommandAllocator <NSObject>
-@property (readonly) NSUInteger allocatedSize;
-- (void)reset;
-@end
-
-@protocol MTL4CommandBuffer <MTLCommandBuffer>
-- (void)beginCommandBufferWithAllocator:(id)allocator;
-- (void)endCommandBuffer;
-- (id<MTL4ComputeCommandEncoder>)computeCommandEncoder;
-- (id<MTL4RenderCommandEncoder>)renderCommandEncoderWithDescriptor:(id)descriptor;
-@end
-
-@protocol MTL4CommandQueue <MTLCommandQueue>
-- (id<MTL4CommandBuffer>)commandBuffer;
-- (void)commit:(id const *)buffers count:(NSUInteger)count options:(id)options;
-- (void)commit:(id const *)buffers count:(NSUInteger)count;
-- (void)signalEvent:(id)event value:(uint64_t)value;
-- (void)waitForEvent:(id)event value:(uint64_t)value;
-- (void)waitForDrawable:(id)drawable;
-- (void)signalDrawable:(id)drawable;
-- (void)addResidencySet:(id)set;
-- (void)updateTextureMappings:(id)texture heap:(id)heap operations:(const void *)operations count:(NSUInteger)count;
-@end
-
-@protocol MTL4CommitFeedback <NSObject>
-@property (readonly) NSError *error;
-@property (readonly) double GPUStartTime;
-@property (readonly) double GPUEndTime;
-@end
-
-@protocol MTL4Compiler <NSObject>
-- (id<MTLLibrary>)newLibraryWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(id)descriptor compilerTaskOptions:(id)options error:(NSError **)error;
-- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(id)descriptor compilerTaskOptions:(id)options error:(NSError **)error;
-- (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(id)descriptor pipeline:(id)pipeline error:(NSError **)error;
-@end
-
-@protocol MTL4CounterHeap <NSObject>
-- (void)invalidateCounterRange:(NSRange)range;
-- (NSData *)resolveCounterRange:(NSRange)range;
-@end
-
-@protocol MTL4PipelineDataSetSerializer <NSObject>
-@optional
-- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error;
-@end
-
-@protocol MTL4FXSpatialScaler <NSObject>
-@optional
-@property (nonatomic) NSUInteger colorTextureUsage;
-@property (nonatomic) NSUInteger outputTextureUsage;
-@property (nonatomic, strong) id<MTLTexture> colorTexture;
-@property (nonatomic, strong) id<MTLTexture> outputTexture;
-@property (nonatomic) NSUInteger inputContentWidth;
-@property (nonatomic) NSUInteger inputContentHeight;
-@property (nonatomic, strong) id<MTLFence> fence;
-- (void)encodeToCommandBuffer:(id)commandBuffer;
-@end
-
-@protocol MTL4FXTemporalScaler <NSObject>
-@optional
-@property (nonatomic) NSUInteger colorTextureUsage;
-@property (nonatomic) NSUInteger depthTextureUsage;
-@property (nonatomic) NSUInteger motionTextureUsage;
-@property (nonatomic) NSUInteger outputTextureUsage;
-@property (nonatomic, strong) id<MTLTexture> colorTexture;
-@property (nonatomic, strong) id<MTLTexture> depthTexture;
-@property (nonatomic, strong) id<MTLTexture> motionTexture;
-@property (nonatomic, strong) id<MTLTexture> outputTexture;
-@property (nonatomic, strong) id<MTLTexture> exposureTexture;
-@property (nonatomic) NSUInteger inputContentWidth;
-@property (nonatomic) NSUInteger inputContentHeight;
-@property (nonatomic) NSUInteger colorContentOffsetX;
-@property (nonatomic) NSUInteger colorContentOffsetY;
-@property (nonatomic) NSUInteger depthContentOffsetX;
-@property (nonatomic) NSUInteger depthContentOffsetY;
-@property (nonatomic) NSUInteger motionContentOffsetX;
-@property (nonatomic) NSUInteger motionContentOffsetY;
-@property (nonatomic) NSUInteger outputOffsetX;
-@property (nonatomic) NSUInteger outputOffsetY;
-@property (nonatomic) float motionVectorScaleX;
-@property (nonatomic) float motionVectorScaleY;
-@property (nonatomic) float jitterOffsetX;
-@property (nonatomic) float jitterOffsetY;
-@property (nonatomic) float preExposure;
-@property (nonatomic) BOOL depthReversed;
-@property (nonatomic) BOOL reset;
-- (void)encodeToCommandBuffer:(id)commandBuffer;
-@end
-
-@interface MTL4CommandQueueDescriptor : NSObject
-@property (nonatomic, strong) dispatch_queue_t feedbackQueue;
-@end
-
-@interface MTL4CommandAllocatorDescriptor : NSObject
-@property (nonatomic, copy) NSString *label;
-@end
-
-@interface MTL4ArgumentTableDescriptor : NSObject
-@property (nonatomic) NSUInteger maxBufferBindCount;
-@property (nonatomic) NSUInteger maxTextureBindCount;
-@property (nonatomic) NSUInteger maxSamplerBindCount;
-@property (nonatomic) NSUInteger maxSamplerStateBindCount;
-@end
-
-@interface MTL4LibraryDescriptor : NSObject
-@property (nonatomic, copy) NSString *source;
-@end
-
-@interface MTL4CommitOptions : NSObject
-- (void)addFeedbackHandler:(void (^)(id<MTL4CommitFeedback> feedback))handler;
-@end
-
-@interface MTL4CounterHeapDescriptor : NSObject
-@property (nonatomic) NSUInteger type;
-@property (nonatomic) NSUInteger count;
-@end
-
-@interface MTL4LibraryFunctionDescriptor : NSObject
-@property (nonatomic, strong) id<MTLLibrary> library;
-@property (nonatomic, copy) NSString *name;
-@property (nonatomic, strong) MTLFunctionConstantValues *constantValues;
-@end
-
-@interface MTL4SpecializedFunctionDescriptor : NSObject
-@property (nonatomic, strong) id functionDescriptor;
-@property (nonatomic, strong) MTLFunctionConstantValues *constantValues;
-@end
-
-@interface MTL4CompilerDescriptor : NSObject
-@property (nonatomic, strong) id pipelineDataSetSerializer;
-@end
-
-@interface MTL4PipelineDescriptor : NSObject
-@end
-
-@interface MTL4PipelineDataSetSerializerDescriptor : NSObject
-@property (nonatomic) NSUInteger configuration;
-@end
-
-@protocol MTL4Archive <NSObject>
-@optional
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(id)descriptor error:(NSError **)error;
-@end
-
-@interface MTL4Archive : NSObject <MTL4Archive>
-@end
-
-@compatibility_alias MTL4RenderPassDescriptor MTLRenderPassDescriptor;
-@compatibility_alias MTL4RenderPipelineDescriptor MTLRenderPipelineDescriptor;
-@compatibility_alias MTL4RenderPipelineColorAttachmentDescriptor MTLRenderPipelineColorAttachmentDescriptor;
-@compatibility_alias MTL4ComputePipelineDescriptor MTLComputePipelineDescriptor;
-@compatibility_alias MTL4MeshRenderPipelineDescriptor MTLMeshRenderPipelineDescriptor;
-@compatibility_alias MTL4FunctionDescriptor MTLFunctionDescriptor;
-
-typedef struct { uint64_t timestamp; } MTL4TimestampHeapEntry;
-typedef struct { NSUInteger mode; } MTL4UpdateSparseTextureMappingOperation;
-typedef NSUInteger MTL4CompilerTaskOptions;
-
-typedef NS_OPTIONS(NSUInteger, MTL4VisibilityOptions) {
-    MTL4VisibilityOptionNone = 0,
-    MTL4VisibilityOptionDevice = 1 << 0,
-    MTL4VisibilityOptionResourceAlias = 1 << 1,
+// Portable barrier bitmasks mapped to genuine SDK Metal 4 enums inside @available(iOS 26, macOS 26, *).
+enum {
+    DM_STAGE_VERTEX   = 1u << 0,
+    DM_STAGE_MESH     = 1u << 1,
+    DM_STAGE_FRAGMENT = 1u << 2,
+    DM_STAGE_DISPATCH = 1u << 3,
+    DM_STAGE_BLIT     = 1u << 4,
+    DM_STAGE_ALL      = 0xFFu,
+};
+enum {
+    DM_VIS_NONE   = 0u,
+    DM_VIS_DEVICE = 1u << 0,
+    DM_VIS_ALIAS  = 1u << 1,
 };
 
+#if !DM_HAVE_MTL4_SDK
+typedef NS_OPTIONS(NSUInteger, MTLStages) {
+    MTLStageVertex   = (1UL << 0),
+    MTLStageMesh     = (1UL << 1),
+    MTLStageFragment = (1UL << 2),
+    MTLStageDispatch = (1UL << 3),
+    MTLStageBlit     = (1UL << 4),
+    MTLStageAll      = 0xFFFFFFFF,
+};
+typedef uint64_t MTLGPUAddress;
+typedef NS_OPTIONS(NSUInteger, MTL4VisibilityOptions) {
+    MTL4VisibilityOptionNone          = 0,
+    MTL4VisibilityOptionDevice        = 1 << 0,
+    MTL4VisibilityOptionResourceAlias = 1 << 1,
+};
 typedef NS_ENUM(NSUInteger, MTL4TimestampGranularity) {
     MTL4TimestampGranularityRelaxed = 0,
 };
-
+#define MTLGPUFamilyMetal4 ((MTLGPUFamily)6001)
+#define MTLPixelFormatUnspecialized ((MTLPixelFormat)999)
+#define MTLColorWriteMaskUnspecialized ((MTLColorWriteMask)0xF)
+#define MTLBlendFactorUnspecialized ((MTLBlendFactor)999)
+#define MTLBlendOperationUnspecialized ((MTLBlendOperation)999)
+#define MTL4CommandQueueErrorDomain @"MTL4CommandQueueErrorDomain"
+#define MTL4CommandQueueErrorTimeout 1
+#define MTL4CommandQueueErrorAccessRevoked 2
+#define MTL4CommandQueueErrorNotPermitted 3
 #define MTL4AlphaToCoverageStateDisabled 0
 #define MTL4AlphaToCoverageStateEnabled 1
 #define MTL4BlendStateDisabled 0
@@ -273,120 +88,101 @@ typedef NS_ENUM(NSUInteger, MTL4TimestampGranularity) {
 #define MTL4BlendStateUnspecialized 2
 #define MTL4CounterHeapTypeTimestamp 0
 #define MTL4PipelineDataSetSerializerConfigurationCaptureBinaries 0
-
-#ifndef MTLGPUFamilyMetal4
-#define MTLGPUFamilyMetal4 ((MTLGPUFamily)6001)
+typedef NSUInteger MTL4CompilerTaskOptions;
+typedef struct { uint64_t timestamp; } MTL4TimestampHeapEntry;
+typedef struct { NSUInteger mode; MTLRegion textureRegion; NSUInteger textureLevel; NSUInteger textureSlice; NSUInteger heapTileOffset; } MTL4UpdateSparseTextureMappingOperation;
+#if !defined(__MAC_14_0) && !defined(__IPHONE_17_0)
+#define MTLTextureUsageShaderAtomic ((MTLTextureUsage)(1UL << 5))
+#endif
 #endif
 
-#ifndef MTL4CommandQueueErrorDomain
-#define MTL4CommandQueueErrorDomain @"MTL4CommandQueueErrorDomain"
-#define MTL4CommandQueueErrorTimeout 1
-#define MTL4CommandQueueErrorAccessRevoked 2
-#define MTL4CommandQueueErrorNotPermitted 3
+static inline int dm_ev_wait_ms(id<MTLSharedEvent> ev, uint64_t val, uint64_t ms) {
+    if (!ev || ev.signaledValue >= val) return 1;
+#if defined(__MAC_15_0) || defined(__IPHONE_18_0)
+    if (@available(iOS 18.0, macOS 15.0, *)) return [ev waitUntilSignaledValue:val timeoutMS:ms];
 #endif
+    static MTLSharedEventListener *ls; static dispatch_once_t once;
+    dispatch_once(&once, ^{ ls = [MTLSharedEventListener new]; });
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [ev notifyListener:ls atValue:val block:^(id<MTLSharedEvent> e, uint64_t v) { (void)e; (void)v; dispatch_semaphore_signal(sem); }];
+    dispatch_time_t dl = (ms >= (uint64_t)INT64_MAX / 1000000ull)
+        ? DISPATCH_TIME_FOREVER
+        : dispatch_time(DISPATCH_TIME_NOW, (int64_t)(ms * 1000000ull));
+    return dispatch_semaphore_wait(sem, dl) == 0;
+}
 
-#ifndef MTLPixelFormatUnspecialized
-#define MTLPixelFormatUnspecialized ((MTLPixelFormat)999)
-#endif
-#ifndef MTLColorWriteMaskUnspecialized
-#define MTLColorWriteMaskUnspecialized ((MTLColorWriteMask)0xF)
-#endif
-#ifndef MTLBlendFactorUnspecialized
-#define MTLBlendFactorUnspecialized ((MTLBlendFactor)999)
-#endif
-#ifndef MTLBlendOperationUnspecialized
-#define MTLBlendOperationUnspecialized ((MTLBlendOperation)999)
-#endif
-
-typedef NS_ENUM(NSUInteger, MTLSamplerReductionMode) {
-    MTLSamplerReductionModeStandard = 0,
-    MTLSamplerReductionModeComparison = 1,
-    MTLSamplerReductionModeMinimum = 2,
-    MTLSamplerReductionModeMaximum = 3,
-};
-
-@interface MTLSamplerDescriptor (Metal4Compat)
-@property (nonatomic) float lodBias;
-@property (nonatomic) MTLSamplerReductionMode reductionMode;
+// Prefixed Metal 3 compatibility classes (zero ObjC collision with system Metal.framework classes).
+@interface DmCompatAllocator : NSObject
+@property (readonly) NSUInteger allocatedSize;
+- (void)reset;
 @end
 
-@interface MTLHeapDescriptor (Metal4Compat)
-@property (nonatomic) NSUInteger maxCompatiblePlacementSparsePageSize;
+@interface DmCompatArgumentTable : NSObject
+- (void)setAddress:(uint64_t)address atIndex:(NSUInteger)index;
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
+- (void)setTexture:(MTLResourceID)texture atIndex:(NSUInteger)index;
+- (void)setSamplerState:(MTLResourceID)sampler atIndex:(NSUInteger)index;
+- (void)bindToRenderEncoder:(id)encoder stages:(MTLRenderStages)stages;
+- (void)bindToComputeEncoder:(id)encoder;
++ (void)notifyEncoderEnded:(id)encoder;
++ (void)ensureArgsForEncoder:(id)encoder;
 @end
 
-@interface MTLTextureDescriptor (Metal4Compat)
-@property (nonatomic) NSUInteger placementSparsePageSize;
+typedef void (^DmCommitFeedbackBlock)(NSError *error, double gpuStart, double gpuEnd);
+
+@interface DmCompatCommitOptions : NSObject {
+@public
+    NSMutableArray *_handlers;
+}
+- (void)addFeedbackHandlerBlock:(DmCommitFeedbackBlock)handler;
 @end
 
-@interface CAMetalLayer (Metal4Compat)
-@property (nonatomic, strong, readonly) id residencySet;
+@interface DmCompatComputeBlitEncoder : NSObject
+- (instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)cb;
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)state;
+- (void)setArgumentTable:(id)table;
+- (void)endEncoding;
 @end
 
-@interface MTLComputePipelineDescriptor (Metal4Compat)
-@property (nonatomic, strong) id computeFunctionDescriptor;
-@end
+// Dual-mode runtime dispatch helpers implemented in mtl4_compat.m.
+id dm_alloc_new(id<MTLDevice> dev, NSString *label, NSError **err);
+void dm_alloc_reset(id alloc);
+uint64_t dm_alloc_size(id alloc);
 
-@interface MTLRenderPipelineColorAttachmentDescriptor (Metal4Compat)
-@property (nonatomic) NSUInteger blendingState;
-@end
+id dm_arg_table_new(id<MTLDevice> dev, NSUInteger maxBuf, NSUInteger maxTex, NSUInteger maxSamp, NSError **err);
+id dm_rp_new(void);
 
-@interface MTLRenderPipelineDescriptor (Metal4Compat)
-@property (nonatomic, strong) id vertexFunctionDescriptor;
-@property (nonatomic, strong) id fragmentFunctionDescriptor;
-@property (nonatomic) NSUInteger alphaToCoverageState;
-@end
+id dm_cb_new(id<MTLDevice> dev, id queue, id res);
+void dm_cb_begin(id cb, id alloc);
+void dm_cb_end(id cb);
+id dm_cb_render_encoder(id cb, id rp);
 
-@interface MTLMeshRenderPipelineDescriptor (Metal4Compat)
-@property (nonatomic, strong) id meshFunctionDescriptor;
-@property (nonatomic, strong) id fragmentFunctionDescriptor;
-@property (nonatomic, strong) id objectFunctionDescriptor;
-@property (nonatomic) NSUInteger alphaToCoverageState;
-@end
+id dm_commit_opts_new(void);
+void dm_commit_opts_add(id opts, DmCommitFeedbackBlock block);
+void dm_q_commit(id queue, id const *cbs, NSUInteger count, id opts);
+void dm_q_add_residency(id queue, id res);
+void dm_q_signal(id queue, id<MTLSharedEvent> ev, uint64_t val);
+void dm_q_wait(id queue, id<MTLSharedEvent> ev, uint64_t val);
+void dm_q_wait_drawable(id queue, id<CAMetalDrawable> dr);
+void dm_q_signal_drawable(id queue, id<CAMetalDrawable> dr);
 
-#if __has_include(<MetalFX/MetalFX.h>)
-#import <MetalFX/MetalFX.h>
-#else
-@interface MTLFXSpatialScalerDescriptor : NSObject
-@end
-@interface MTLFXTemporalScalerDescriptor : NSObject
-@end
-#endif
+void dm_compat_bar_queue(id cb, id enc);
+void dm_compat_bar_after(id cb, id enc);
+void dm_compat_bar_encoder(id enc, unsigned afterStages, unsigned beforeStages);
+void dm_mtl4_bar_queue(id enc, unsigned afterStages, unsigned beforeStages, unsigned visFlags);
+void dm_mtl4_bar_after(id enc, unsigned afterStages, unsigned beforeQueueStages, unsigned visFlags);
+void dm_mtl4_bar_encoder(id enc, unsigned afterStages, unsigned beforeStages, unsigned visFlags);
 
-@interface MTLFXSpatialScalerDescriptor (Metal4Compat)
-+ (BOOL)supportsMetal4FX:(id<MTLDevice>)device;
-- (id<MTL4FXSpatialScaler>)newSpatialScalerWithDevice:(id<MTLDevice>)device compiler:(id)compiler;
-@end
+void dm_tbl_set_addr_real(id tbl, uint64_t gpu, NSUInteger idx);
+void dm_tbl_set_tex_real(id tbl, uint64_t rid, NSUInteger idx);
+void dm_tbl_set_samp_real(id tbl, uint64_t rid, NSUInteger idx);
+void dm_r_set_table_real(id enc, id tbl, MTLRenderStages stages);
+void dm_c_set_table_real(id enc, id tbl);
+void dm_compat_ensure_args(id enc);
+void dm_compat_notify_end(id enc);
 
-@interface MTLFXTemporalScalerDescriptor (Metal4Compat)
-+ (BOOL)supportsMetal4FX:(id<MTLDevice>)device;
-- (id<MTL4FXTemporalScaler>)newTemporalScalerWithDevice:(id<MTLDevice>)device compiler:(id)compiler;
-@end
-
-@protocol MTL4DeviceProtocol <MTLDevice>
-@optional
-- (id)newCommandBuffer;
-- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id)newCommandAllocator;
-- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4Compiler>)newCompilerWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(id)descriptor;
-- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id)newArchiveWithURL:(id)url error:(NSError **)error;
-- (uint64_t)queryTimestampFrequency;
-@property (readonly) NSUInteger maximumConcurrentCompilationTaskCount;
-@end
-
-#define MTLDevice MTL4DeviceProtocol
-
-@interface NSObject (MTL4DeviceExtensions)
-- (id)newCommandBuffer;
-- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4Compiler>)newCompilerWithDescriptor:(id)descriptor error:(NSError **)error;
-- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(id)descriptor;
-- (uint64_t)queryTimestampFrequency;
-@property (readonly) NSUInteger maximumConcurrentCompilationTaskCount;
-@end
+void dm_compat_r_draw_ind(id enc, MTLPrimitiveType p, uint64_t ind);
+void dm_compat_r_draw_idx(id enc, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi);
+void dm_compat_r_draw_idx_ind(id enc, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind);
+void dm_compat_r_mesh_ind(id enc, uint64_t ind, MTLSize to, MTLSize tm);
+void dm_compat_c_dispatch_ind(id enc, uint64_t ind, MTLSize t);

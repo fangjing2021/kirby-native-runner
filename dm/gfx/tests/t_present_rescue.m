@@ -1,4 +1,5 @@
 // Exercise the production watchdog with a silent display link and a controlled clock; no GPU or game files. --metal also checks real layer ownership.
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 #import <QuartzCore/CAMetalDisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 @interface SilentDisplayLink : NSObject
@@ -165,3 +166,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc == 2) metal_lifecycle();
     printf("present rescue: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
+#else
+#include <stdio.h>
+int main(void) { printf("present rescue: skipped (no CAMetalDisplayLink SDK)\n"); return 0; }
+#endif

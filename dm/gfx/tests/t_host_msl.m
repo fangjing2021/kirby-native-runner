@@ -5,6 +5,7 @@
 #import <objc/runtime.h>
 #include <stdio.h>
 #include "../nvn/host_msl.h"
+#include "../nvn/mtl4_compat.h"
 #include "host_msl_gen.h"
 
 static int g_src_compiles, fails, checks;
@@ -17,7 +18,11 @@ int main(void) { @autoreleasepool {
     Method m = class_getInstanceMethod([(id)dev class], @selector(newLibraryWithSource:options:error:));
     if (!m) { printf("FAIL: the device has no newLibraryWithSource:options:error: to count\n"); return 1; }
     g_old = method_setImplementation(m, (IMP)src_hook);
-    id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+    id comp = nil;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *))
+        comp = [dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+#endif
     int n = (int)(sizeof k_host_msl / sizeof *k_host_msl);
     CHECK(n >= 12, "%d host libraries", n);
     for (int i = 0; i < n; i++) {

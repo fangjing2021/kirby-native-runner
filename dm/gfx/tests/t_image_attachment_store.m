@@ -12,7 +12,7 @@ static tex_t color = {.magic=MAGIC('T','E','X',0),.serial=99801};
 static prog_t programs[3] = {{.serial=99802},{.serial=99803},{.serial=99804}};
 static void seed(void) {
     for (unsigned layer=0;layer<4;layer++) {
-        MTL4RenderPassDescriptor *p=[MTL4RenderPassDescriptor new];
+        MTLRenderPassDescriptor *p=dm_rp_new();
         p.colorAttachments[0].texture=tex_mtl(&color); p.colorAttachments[0].slice=layer;
         p.colorAttachments[0].loadAction=MTLLoadActionClear;
         p.colorAttachments[0].storeAction=MTLStoreActionStore;
@@ -40,7 +40,7 @@ static void run(int mode, int store_all) {
     uint64_t discarded=g_sd_n_dead;
     if(mode==7) { // Exercise the store-decision boundary with a real DontCare-load pass (image-only production passes normally load).
         R.has_rt=1; R.rt=code.rt;
-        MTL4RenderPassDescriptor *pd=[MTL4RenderPassDescriptor new];
+        MTLRenderPassDescriptor *pd=dm_rp_new();
         pd.colorAttachments[0].texture=tex_mtl(&color); pd.colorAttachments[0].loadAction=MTLLoadActionDontCare;
         pd.colorAttachments[0].storeAction=MTLStoreActionUnknown; g_enc=enc_r_begin(pd);
         g_sd[0]=(sd_att){.ser=color.serial,.idx=0,.bytes=256,.load=0}; g_nsd=1;

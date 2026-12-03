@@ -1,29 +1,46 @@
 #!/bin/bash
 set -euo pipefail
 
-echo "=== 1. Configure Xcode 16 ==="
-if [ -d /Applications/Xcode_16.2.app ]; then
-  sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer
-elif [ -d /Applications/Xcode_16.1.app ]; then
-  sudo xcode-select -s /Applications/Xcode_16.1.app/Contents/Developer
-elif [ -d /Applications/Xcode_16.0.app ]; then
-  sudo xcode-select -s /Applications/Xcode_16.0.app/Contents/Developer
-elif [ -d /Applications/Xcode_16.app ]; then
-  sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer
+echo "=== 1. Configure Xcode (26/27+ SDK) ==="
+ls -d /Applications/Xcode*.app 2>/dev/null || true
+XCODE_APP=""
+for pat in "/Applications/Xcode_27"*.app "/Applications/Xcode_26"*.app "/Applications/Xcode.app"; do
+  matches=( $pat )
+  for m in "${matches[@]}"; do
+    if [ -d "$m/Contents/Developer" ]; then
+      XCODE_APP="$m"
+    fi
+  done
+  [ -n "$XCODE_APP" ] && break
+done
+if [ -n "$XCODE_APP" ]; then
+  echo "Using Xcode: $XCODE_APP"
+  sudo xcode-select -s "$XCODE_APP/Contents/Developer"
 fi
 xcodebuild -version
-xcrun -sdk iphoneos metal --version
-xcodebuild -runFirstLaunch || true
-for attempt in 1 2 3 4 5; do
-  echo "Downloading iOS platform (attempt $attempt)..."
-  if sudo xcodebuild -downloadPlatform iOS; then
-    echo "iOS platform download succeeded."
-    break
-  else
-    echo "Attempt $attempt failed. Waiting 5s before retry..."
+sudo xcodebuild -runFirstLaunch || true
+if ! xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
+  for attempt in 1 2 3 4 5; do
+    echo "Downloading iOS platform (attempt $attempt)..."
+    if sudo xcodebuild -downloadPlatform iOS; then
+      echo "iOS platform download succeeded."
+      break
+    fi
     sleep 5
-  fi
-done
+  done
+fi
+if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+  for attempt in 1 2 3; do
+    echo "Downloading MetalToolchain (attempt $attempt)..."
+    if sudo xcodebuild -downloadComponent MetalToolchain; then
+      echo "MetalToolchain download succeeded."
+      break
+    fi
+    sleep 5
+  done
+fi
+xcrun --sdk iphoneos --show-sdk-version
+xcrun -sdk iphoneos metal --version
 
 echo "=== 2. Install .NET 10 Runtime ==="
 curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 || true

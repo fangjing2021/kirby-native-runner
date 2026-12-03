@@ -324,7 +324,9 @@ int main(void) { @autoreleasepool {
     mtl_init();
     if (!fixtures(@(dir))) { fprintf(stderr, "failed to compile synthetic shader fixtures\n"); [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil]; return 1; }
     // The prebuild tool's default workers: as many compiles as Metal runs at once, however few cores level 0 has
+#if defined(__MAC_13_3) || defined(__IPHONE_16_4)
     EXPECT("prebuild tool workers: Metal's concurrent compiles", g_dev.maximumConcurrentCompilationTaskCount, compile_tasks());
+#endif
     singleflight(@(dir));
     scenario(@(dir), 0); scenario(@(dir), 1);
     native_mesh(@(dir));

@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     name: Build Kirby iOS IPA
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
 
     steps:
@@ -25,9 +25,9 @@ jobs:
           path: |
             build/ios/dmsh_b
             build/shcache
-          key: kirby-shaders-${{ hashFiles('build_inputs/kirby_shpkg.tar.gz', 'dm/games/01004D300C5AE000/shader_facts.tsv', 'dm/games/01004D300C5AE000/shader_facts_manual.tsv') }}
+          key: kirby-shaders-xc26-${{ hashFiles('build_inputs/kirby_shpkg.tar.gz', 'dm/games/01004D300C5AE000/shader_facts.tsv', 'dm/games/01004D300C5AE000/shader_facts_manual.tsv') }}
           restore-keys: |
-            kirby-shaders-
+            kirby-shaders-xc26-
 
       - name: Run Build Script
         run: |
@@ -40,7 +40,7 @@ jobs:
           path: |
             build/ios/dmsh_b
             build/shcache
-          key: kirby-shaders-${{ hashFiles('build_inputs/kirby_shpkg.tar.gz', 'dm/games/01004D300C5AE000/shader_facts.tsv', 'dm/games/01004D300C5AE000/shader_facts_manual.tsv') }}
+          key: kirby-shaders-xc26-${{ hashFiles('build_inputs/kirby_shpkg.tar.gz', 'dm/games/01004D300C5AE000/shader_facts.tsv', 'dm/games/01004D300C5AE000/shader_facts_manual.tsv') }}
 
       - name: Extract DmIOS Fast Archive
         run: |

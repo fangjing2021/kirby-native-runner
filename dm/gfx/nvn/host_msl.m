@@ -6,7 +6,7 @@
 
 #define HLOG(...) do { fprintf(stderr, "[dm] [msl] " __VA_ARGS__); fputc('\n', stderr); } while (0)
 
-id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id<MTL4Compiler> comp, const char *name, NSError **e) {
+id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id comp, const char *name, NSError **e) {
     static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT; static NSMutableDictionary<NSString *, id<MTLLibrary>> *libs; static int said;
     if (!dev || !name) return nil;
     NSString *key = [NSString stringWithFormat:@"%p/%s", (__bridge void *)dev, name];
@@ -27,8 +27,16 @@ id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id<MTL4Compiler> comp, const char
     if (!lib) {   // the build had no Metal compiler, or this system does not take the library: compile its source (through the MTLDevice, also from MTL4Compiler)
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         NSString *src = @(k_host_msl[i].src);
-        if (comp) { MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new]; ld.source = src; lib = [comp newLibraryWithDescriptor:ld error:e]; }
-        else lib = [dev newLibraryWithSource:src options:nil error:e];
+        if (comp && !dm_mtl3_mode()) {
+#if DM_HAVE_MTL4_SDK
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+                ld.source = src;
+                lib = [(id<MTL4Compiler>)comp newLibraryWithDescriptor:ld error:e];
+            }
+#endif
+        }
+        if (!lib) lib = [dev newLibraryWithSource:src options:nil error:e];
         HLOG("[RED] host shader library %s %s: compiled from its source in %.1f ms%s", name,
              k_host_msl[i].lib_len ? [NSString stringWithFormat:@"did not load (%@)", le.localizedDescription].UTF8String : "was not compiled when the host was built (no Metal toolchain)",
              (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, lib ? "" : " and failed");

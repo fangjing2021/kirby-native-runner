@@ -38,7 +38,7 @@ int main(void) { @autoreleasepool {
     CHECK(!alias_has(old) && alias_has(upgraded), "sharing membership follows the replacement");
     uint32_t pixels[16]; for (int i = 0; i < 16; i++) pixels[i] = 0x44332211u;
     id<MTLBuffer> src = [g_dev newBufferWithBytes:pixels length:sizeof pixels options:MTLResourceStorageModeShared]; res_add(src);
-    id<MTL4ComputeCommandEncoder> encoder = blit();
+    id encoder = blit();
     enc_b_copy_buffer_texture(encoder, src, 0, 16, sizeof pixels, MTLSizeMake(4,4,1), upgraded, 0, 0, MTLOriginMake(0,0,0));
     for (int j = 0; j < 2; j++) {
         id<MTLTexture> texture = tex_mtl(j ? &ghost : &b);

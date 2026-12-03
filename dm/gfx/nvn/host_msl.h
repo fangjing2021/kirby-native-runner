@@ -5,4 +5,4 @@
 #import <Metal/Metal.h>
 #import "mtl4_compat.h"
 
-id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id<MTL4Compiler> comp, const char *name, NSError **e);
+id<MTLLibrary> host_msl_lib(id<MTLDevice> dev, id comp, const char *name, NSError **e);

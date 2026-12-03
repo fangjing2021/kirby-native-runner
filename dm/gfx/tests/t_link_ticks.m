@@ -2,6 +2,7 @@
 // ticks per vsync, so present_interval display at DM_PRESENT_HZ=120 needs the first to reach one frame per tick. The real acquire also covers fractional rates and the game/step
 // pacing branches. A controlled clock and timed wait deliver one tick per wake: a sleeping ticker can miss the acquire's real deadline on a busy CI runner
 #import <Foundation/Foundation.h>
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 #include <pthread.h>
 #include <time.h>
 #include <errno.h>
@@ -153,3 +154,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "snap", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the snapshot cases pass");
     printf("t_link_ticks: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
+#else
+#include <stdio.h>
+int main(void) { printf("t_link_ticks: skipped (no CAMetalDisplayLink SDK)\n"); return 0; }
+#endif

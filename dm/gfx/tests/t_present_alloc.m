@@ -1,6 +1,7 @@
 // Display-link presents with the GPU held back: a present must not reset a command allocator whose own present has not run yet. Real Metal 4 queue and offscreen
 // drawables; the link's callback is called by hand (no window, no game files). Two cases: a dropped frame (two presents in flight) and one frame per tick (three in flight).
 #include "../nvn/nvn_mtl.m"
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>) && DM_HAVE_MTL4_SDK && DM_HAVE_RESIDENCY_SDK
 @interface FakeLinkUpdate : NSObject
 @property id<CAMetalDrawable> drawable;
 @property CFTimeInterval targetPresentationTimestamp;
@@ -112,3 +113,6 @@ int main(void) { @autoreleasepool {
     CHECK("ticket 5 shows its own picture", bad == 0);
     printf("present allocators: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }
+#else
+int main(void) { printf("present allocators: skipped (requires Metal 4 & CAMetalDisplayLink SDK)\n"); return 0; }
+#endif

@@ -37,7 +37,7 @@ int main(void) {
         ClockDevice *device = [ClockDevice new];
         ClockHeap *heap = [ClockHeap new];
         g_dev = (id<MTLDevice>)device;
-        g_ts_heap = (id<MTL4CounterHeap>)heap;
+        g_ts_heap = (id)heap;
         const uint64_t age = 8000000, delay = 20000000, offset = 100000000;
         // The sampled CPU time predates the report by at least 20 ms. A late guest-clock
         // read would add that scheduling delay to the value sent to the game.

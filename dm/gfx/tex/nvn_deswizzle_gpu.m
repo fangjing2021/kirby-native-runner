@@ -25,10 +25,10 @@ int nvn_deswz_gpu_direct_supported(const nvn_texdesc *d) {
     return g_nvn_deswz_direct && d && d->format == 0x29 && (d->target == 4 || d->target == 9) &&
         !(d->flags & 0x38) && d->samples <= 1 && d->width && d->height && d->width <= 64 && d->height <= 64 && d->depth >= 32;
 }
-int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
+int nvn_deswz_gpu_direct_m4(id enc, id table,
                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                             const nvn_texdesc *d, unsigned level, id<MTLTexture> view) {
-    if (!nvn_deswz_gpu_direct_supported(d) || !enc || !table || !params || !src || !view ||
+    if (!nvn_deswz_gpu_direct_supported(d) || !enc || (!dm_mtl3_mode() && !table) || !params || !src || !view ||
         view.pixelFormat != MTLPixelFormatRGBA16Uint || view.textureType != MTLTextureType2DArray ||
         level >= view.mipmapLevelCount || (src_off & 7) || params_off + 64 > params.length) return -1;
     nvn_texlayout layout; nvn_tex_layout(d, &layout);
@@ -38,29 +38,32 @@ int nvn_deswz_gpu_direct_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTa
     struct {uint64_t src_off,base,layer_stride;uint32_t width,height,layers,level,th,gobs_x,gob2;} p = {
         src_off,base,layout.layer_size,MAX(d->width>>level,1u),MAX(d->height>>level,1u),layout.layers,level,th,MAX(nvn_tex_level_gobs(d,level),(row+63u)/64u),(uint32_t)nvn_gob_switch2};
     memcpy((uint8_t*)params.contents+params_off,&p,sizeof p);
-    [enc setArgumentTable:table];[enc setComputePipelineState:g_nvn_deswz_direct];
-    if ([table respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-        [(id)table setBuffer:src offset:0 atIndex:0];
-        [(id)table setBuffer:params offset:params_off atIndex:2];
-    } else {
-        [table setAddress:src.gpuAddress atIndex:0];
-        [table setAddress:params.gpuAddress + params_off atIndex:2];
+    if (dm_mtl3_mode()) {
+        id<MTLComputeCommandEncoder> ce = (id<MTLComputeCommandEncoder>)enc;
+        [ce setComputePipelineState:g_nvn_deswz_direct];
+        [ce setTexture:view atIndex:0];
+        [ce setBuffer:src offset:0 atIndex:0];
+        [ce setBuffer:params offset:params_off atIndex:2];
+        [ce useResource:view usage:MTLResourceUsageWrite];
+        [ce useResource:src usage:MTLResourceUsageRead];
+        [ce useResource:params usage:MTLResourceUsageRead];
+        [ce dispatchThreadgroups:MTLSizeMake((p.width+7)/8,(p.height+3)/4,p.layers) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+        return 0;
     }
-    [table setTexture:view.gpuResourceID atIndex:0];
-    if ([enc respondsToSelector:@selector(setTexture:atIndex:)]) {
-        [(id<MTLComputeCommandEncoder>)enc setTexture:view atIndex:0];
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc;
+        id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)table;
+        [ce setArgumentTable:tbl];
+        [ce setComputePipelineState:g_nvn_deswz_direct];
+        [tbl setAddress:src.gpuAddress atIndex:0];
+        [tbl setAddress:params.gpuAddress + params_off atIndex:2];
+        [tbl setTexture:view.gpuResourceID atIndex:0];
+        [ce dispatchThreadgroups:MTLSizeMake((p.width+7)/8,(p.height+3)/4,p.layers) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+        return 0;
     }
-    if ([enc respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-        [(id<MTLComputeCommandEncoder>)enc setBuffer:src offset:0 atIndex:0];
-        [(id<MTLComputeCommandEncoder>)enc setBuffer:params offset:params_off atIndex:2];
-    }
-    if ([enc respondsToSelector:@selector(useResource:usage:)]) {
-        [(id<MTLComputeCommandEncoder>)enc useResource:view usage:MTLResourceUsageWrite];
-        [(id<MTLComputeCommandEncoder>)enc useResource:src usage:MTLResourceUsageRead];
-        [(id<MTLComputeCommandEncoder>)enc useResource:params usage:MTLResourceUsageRead];
-    }
-    [enc dispatchThreadgroups:MTLSizeMake((p.width+7)/8,(p.height+3)/4,p.layers) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
-    return 0;
+#endif
+    return -1;
 }
 
 int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, uint64_t src_off,
@@ -84,11 +87,11 @@ int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, ui
     return 0;
 }
 
-int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
+int nvn_deswz_gpu_encode_m4(id enc, id table,
                             id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off,
                             const nvn_texdesc *d, unsigned level, unsigned layer,
                             id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
-    if (!g_nvn_deswz_pipeline || !enc || !table || !params || !src || !dst || !d) return -1;
+    if (!g_nvn_deswz_pipeline || !enc || (!dm_mtl3_mode() && !table) || !params || !src || !dst || !d) return -1;
     uint32_t row_bytes, rows, slices, bpb;
     uint64_t base;
     unsigned th, td;
@@ -97,29 +100,32 @@ int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTa
         src_off, dst_off, base, dst_pitch, row_bytes, rows, slices, th, td, MAX(nvn_tex_level_gobs(d, level), (row_bytes + 63u) >> 6), (uint32_t)nvn_gob_switch2   // GOB columns as laid out (nvn_tex_level_gobs)
     };
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
-    [enc setArgumentTable:table];
-    [enc setComputePipelineState:g_nvn_deswz_pipeline];
-    if ([table respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-        [(id)table setBuffer:src offset:0 atIndex:0];
-        [(id)table setBuffer:dst offset:0 atIndex:1];
-        [(id)table setBuffer:params offset:params_off atIndex:2];
-    } else {
-        [table setAddress:src.gpuAddress atIndex:0];
-        [table setAddress:dst.gpuAddress atIndex:1];
-        [table setAddress:params.gpuAddress + params_off atIndex:2];
-    }
-    if ([enc respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-        [(id<MTLComputeCommandEncoder>)enc setBuffer:src offset:0 atIndex:0];
-        [(id<MTLComputeCommandEncoder>)enc setBuffer:dst offset:0 atIndex:1];
-        [(id<MTLComputeCommandEncoder>)enc setBuffer:params offset:params_off atIndex:2];
-    }
-    if ([enc respondsToSelector:@selector(useResource:usage:)]) {
-        [(id<MTLComputeCommandEncoder>)enc useResource:src usage:MTLResourceUsageRead];
-        [(id<MTLComputeCommandEncoder>)enc useResource:dst usage:MTLResourceUsageWrite];
-        [(id<MTLComputeCommandEncoder>)enc useResource:params usage:MTLResourceUsageRead];
-    }
     NSUInteger gobs_x = (row_bytes + 63u) >> 6;
     NSUInteger gobs_y = (rows + 7u) >> 3;
-    [enc dispatchThreadgroups:MTLSizeMake(gobs_x, gobs_y, slices) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    return 0;
+    if (dm_mtl3_mode()) {
+        id<MTLComputeCommandEncoder> ce = (id<MTLComputeCommandEncoder>)enc;
+        [ce setComputePipelineState:g_nvn_deswz_pipeline];
+        [ce setBuffer:src offset:0 atIndex:0];
+        [ce setBuffer:dst offset:0 atIndex:1];
+        [ce setBuffer:params offset:params_off atIndex:2];
+        [ce useResource:src usage:MTLResourceUsageRead];
+        [ce useResource:dst usage:MTLResourceUsageWrite];
+        [ce useResource:params usage:MTLResourceUsageRead];
+        [ce dispatchThreadgroups:MTLSizeMake(gobs_x, gobs_y, slices) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return 0;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc;
+        id<MTL4ArgumentTable> tbl = (id<MTL4ArgumentTable>)table;
+        [ce setArgumentTable:tbl];
+        [ce setComputePipelineState:g_nvn_deswz_pipeline];
+        [tbl setAddress:src.gpuAddress atIndex:0];
+        [tbl setAddress:dst.gpuAddress atIndex:1];
+        [tbl setAddress:params.gpuAddress + params_off atIndex:2];
+        [ce dispatchThreadgroups:MTLSizeMake(gobs_x, gobs_y, slices) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+        return 0;
+    }
+#endif
+    return -1;
 }

@@ -39,7 +39,7 @@ int main(void) { @autoreleasepool {
     int pools0 = g_npool;
     mtl_pool_add(mem, GB);
     CHECK("no buffer until a lookup", g_npool == pools0 && g_nbig == 1);
-    CHECK("overlapping buffers: barriers carry alias visibility", resource_vis() & MTL4VisibilityOptionResourceAlias);
+    CHECK("overlapping buffers: barriers carry alias visibility", nvn_res_vis() & DM_VIS_ALIAS);
     id<MTLBuffer> a = look(base + 100, 4096);
     CHECK("one chunk", g_npool == pools0 + 1);
     CHECK("a chunk is far smaller than the pool", a.length <= 3 * BIG_S);

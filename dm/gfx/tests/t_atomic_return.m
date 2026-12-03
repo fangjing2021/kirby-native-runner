@@ -3,6 +3,9 @@
 // Usage: t_atomic_return <metallib> <expected texel 0> <buffer|2d|2darray|3d>; the image is 8 wide, 4 high, 3 layers or slices deep
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#if !defined(__MAC_14_0) && !defined(__IPHONE_17_0)
+#define MTLTextureUsageShaderAtomic ((MTLTextureUsage)(1UL << 5))
+#endif
 #include <assert.h>
 #include <string.h>
 

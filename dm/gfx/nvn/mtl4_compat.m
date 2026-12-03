@@ -2,119 +2,35 @@
 #include "nvn_mtl.h"
 #import <objc/runtime.h>
 #import <os/lock.h>
+#include <stdatomic.h>
 
-@implementation MTL4CommandQueueDescriptor
-@end
+static _Atomic int g_dm_mtl3 = 0;
 
-@implementation MTL4CommandAllocatorDescriptor
-@end
-
-@implementation MTL4ArgumentTableDescriptor
-@end
-
-@implementation MTL4LibraryDescriptor
-@end
-
-@interface MTL4CommitFeedbackImpl : NSObject <MTL4CommitFeedback>
-@property (nonatomic, strong) NSError *error;
-@property (nonatomic) double GPUStartTime;
-@property (nonatomic) double GPUEndTime;
-@end
-
-@implementation MTL4CommitFeedbackImpl
-@end
-
-@implementation MTL4CommitOptions {
-@public
-    NSMutableArray *_handlers;
+int dm_mtl3_mode(void) {
+    return atomic_load_explicit(&g_dm_mtl3, memory_order_relaxed);
 }
+
+void dm_set_mtl3_mode(int mtl3) {
+    atomic_store_explicit(&g_dm_mtl3, mtl3 ? 1 : 0, memory_order_relaxed);
+}
+
+@implementation DmCompatAllocator
+- (NSUInteger)allocatedSize { return 0; }
+- (void)reset {}
+@end
+
+@implementation DmCompatCommitOptions
 - (instancetype)init {
     if ((self = [super init])) {
         _handlers = [NSMutableArray array];
     }
     return self;
 }
-- (void)addFeedbackHandler:(void (^)(id<MTL4CommitFeedback> feedback))handler {
+- (void)addFeedbackHandlerBlock:(DmCommitFeedbackBlock)handler {
     if (handler) {
         if (!_handlers) _handlers = [NSMutableArray array];
         [_handlers addObject:[handler copy]];
     }
-}
-@end
-
-@implementation MTL4CounterHeapDescriptor
-@end
-
-@implementation MTL4LibraryFunctionDescriptor
-@end
-
-@implementation MTL4SpecializedFunctionDescriptor
-@end
-
-@implementation MTL4CompilerDescriptor
-@end
-
-@implementation MTL4PipelineDescriptor
-@end
-
-@implementation MTL4PipelineDataSetSerializerDescriptor
-@end
-
-@implementation MTL4Archive
-@end
-
-@implementation MTLSamplerDescriptor (Metal4Compat)
-- (float)lodBias {
-    return 0.0f;
-}
-- (void)setLodBias:(float)lodBias {
-    (void)lodBias;
-}
-- (MTLSamplerReductionMode)reductionMode {
-    return MTLSamplerReductionModeStandard;
-}
-- (void)setReductionMode:(MTLSamplerReductionMode)mode {
-    (void)mode;
-}
-@end
-
-@implementation CAMetalLayer (Metal4Compat)
-- (id)residencySet {
-    return nil;
-}
-@end
-
-@implementation MTLFXSpatialScalerDescriptor (Metal4Compat)
-+ (BOOL)supportsMetal4FX:(id<MTLDevice>)device {
-    if (!device) return NO;
-    if ([MTLFXSpatialScalerDescriptor respondsToSelector:@selector(supportsDevice:)]) {
-        return [MTLFXSpatialScalerDescriptor supportsDevice:device];
-    }
-    return YES;
-}
-- (id)newSpatialScalerWithDevice:(id)device compiler:(id)compiler {
-    (void)compiler;
-    if ([self respondsToSelector:@selector(newSpatialScalerWithDevice:)]) {
-        return [self newSpatialScalerWithDevice:device];
-    }
-    return nil;
-}
-@end
-
-@implementation MTLFXTemporalScalerDescriptor (Metal4Compat)
-+ (BOOL)supportsMetal4FX:(id<MTLDevice>)device {
-    if (!device) return NO;
-    if ([MTLFXTemporalScalerDescriptor respondsToSelector:@selector(supportsDevice:)]) {
-        return [MTLFXTemporalScalerDescriptor supportsDevice:device];
-    }
-    return YES;
-}
-- (id)newTemporalScalerWithDevice:(id)device compiler:(id)compiler {
-    (void)compiler;
-    if ([self respondsToSelector:@selector(newTemporalScalerWithDevice:)]) {
-        return [self newTemporalScalerWithDevice:device];
-    }
-    return nil;
 }
 @end
 
@@ -138,7 +54,7 @@ static NSMapTable *s_rid_textures = nil;
 static NSMapTable *s_rid_samplers = nil;
 
 void mtl_register_texture(id<MTLTexture> tex) {
-    if (!tex) return;
+    if (!dm_mtl3_mode() || !tex) return;
     uint64_t rid = tex.gpuResourceID._impl;
     if (!rid) return;
     @autoreleasepool {
@@ -150,7 +66,7 @@ void mtl_register_texture(id<MTLTexture> tex) {
 }
 
 void mtl_register_sampler(id<MTLSamplerState> samp) {
-    if (!samp) return;
+    if (!dm_mtl3_mode() || !samp) return;
     uint64_t rid = samp.gpuResourceID._impl;
     if (!rid) return;
     @autoreleasepool {
@@ -187,9 +103,10 @@ static __unsafe_unretained DmCompatArgumentTable *s_all_tables[64];
 static int s_all_tables_count = 0;
 static os_unfair_lock s_tables_lock = OS_UNFAIR_LOCK_INIT;
 
-// Thread-local active tables: prevents nvn-present / DisplayLink from stomping dm-encode / replay tables
 static __thread __unsafe_unretained DmCompatArgumentTable *s_active_vt = nil;
 static __thread __unsafe_unretained DmCompatArgumentTable *s_active_ft = nil;
+static __thread __unsafe_unretained DmCompatArgumentTable *s_active_mt = nil;
+static __thread __unsafe_unretained DmCompatArgumentTable *s_active_ot = nil;
 static __thread __unsafe_unretained DmCompatArgumentTable *s_active_ct = nil;
 
 @implementation DmCompatArgumentTable {
@@ -248,6 +165,8 @@ static __thread __unsafe_unretained DmCompatArgumentTable *s_active_ct = nil;
 
 static char kCompatVtKey;
 static char kCompatFtKey;
+static char kCompatMtKey;
+static char kCompatOtKey;
 static char kCompatCtKey;
 
 + (void)ensureArgsForEncoder:(id)encoder {
@@ -255,31 +174,22 @@ static char kCompatCtKey;
     if ([encoder respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
         DmCompatArgumentTable *vt = objc_getAssociatedObject(encoder, &kCompatVtKey);
         DmCompatArgumentTable *ft = objc_getAssociatedObject(encoder, &kCompatFtKey);
+        DmCompatArgumentTable *mt = objc_getAssociatedObject(encoder, &kCompatMtKey);
+        DmCompatArgumentTable *ot = objc_getAssociatedObject(encoder, &kCompatOtKey);
         if (!vt) vt = s_active_vt;
         if (!ft) ft = s_active_ft;
-        if (vt) {
-            if (vt->_encoder == encoder && !vt->_dirty_mask && !vt->_texture_dirty_mask && !vt->_sampler_dirty_mask) {
-                // fast path: already bound and clean
-            } else {
-                [vt applyDirtyToEncoder:encoder];
-            }
-        }
-        if (ft) {
-            if (ft->_encoder == encoder && !ft->_dirty_mask && !ft->_texture_dirty_mask && !ft->_sampler_dirty_mask) {
-                // fast path: already bound and clean
-            } else {
-                [ft applyDirtyToEncoder:encoder];
+        DmCompatArgumentTable *tables[4] = {vt, ft, mt ?: s_active_mt, ot ?: s_active_ot};
+        for (int i = 0; i < 4; i++) {
+            DmCompatArgumentTable *t = tables[i];
+            if (t && (t->_encoder != encoder || t->_dirty_mask || t->_texture_dirty_mask || t->_sampler_dirty_mask)) {
+                [t applyDirtyToEncoder:encoder];
             }
         }
     } else {
         DmCompatArgumentTable *ct = objc_getAssociatedObject(encoder, &kCompatCtKey);
         if (!ct) ct = s_active_ct;
-        if (ct) {
-            if (ct->_encoder == encoder && !ct->_dirty_mask && !ct->_texture_dirty_mask && !ct->_sampler_dirty_mask) {
-                // fast path: already bound and clean
-            } else {
-                [ct applyDirtyToEncoder:encoder];
-            }
+        if (ct && (ct->_encoder != encoder || ct->_dirty_mask || ct->_texture_dirty_mask || ct->_sampler_dirty_mask)) {
+            [ct applyDirtyToEncoder:encoder];
         }
     }
 }
@@ -295,15 +205,79 @@ static char kCompatCtKey;
     }
     if (s_active_vt && s_active_vt->_encoder == nil) s_active_vt = nil;
     if (s_active_ft && s_active_ft->_encoder == nil) s_active_ft = nil;
+    if (s_active_mt && s_active_mt->_encoder == nil) s_active_mt = nil;
+    if (s_active_ot && s_active_ot->_encoder == nil) s_active_ot = nil;
     if (s_active_ct && s_active_ct->_encoder == nil) s_active_ct = nil;
     os_unfair_lock_unlock(&s_tables_lock);
+}
+
+static inline void compat_bind_buf(id encoder, BOOL isCompute, MTLRenderStages stages, id<MTLBuffer> buf, NSUInteger off, NSUInteger idx) {
+    if (isCompute) {
+        if ([encoder respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
+            [(id<MTLComputeCommandEncoder>)encoder setBuffer:buf offset:off atIndex:idx];
+        }
+        return;
+    }
+    if ((stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexBuffer:offset:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setVertexBuffer:buf offset:off atIndex:idx];
+    }
+    if ((stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentBuffer:offset:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setFragmentBuffer:buf offset:off atIndex:idx];
+    }
+    if ((stages & MTLRenderStageMesh) && [encoder respondsToSelector:@selector(setMeshBuffer:offset:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setMeshBuffer:buf offset:off atIndex:idx];
+    }
+    if ((stages & MTLRenderStageObject) && [encoder respondsToSelector:@selector(setObjectBuffer:offset:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setObjectBuffer:buf offset:off atIndex:idx];
+    }
+}
+
+static inline void compat_bind_tex(id encoder, BOOL isCompute, MTLRenderStages stages, id<MTLTexture> tex, NSUInteger idx) {
+    if (isCompute) {
+        if ([encoder conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
+            [(id<MTLComputeCommandEncoder>)encoder setTexture:tex atIndex:idx];
+        }
+        return;
+    }
+    if ((stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setVertexTexture:tex atIndex:idx];
+    }
+    if ((stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setFragmentTexture:tex atIndex:idx];
+    }
+    if ((stages & MTLRenderStageMesh) && [encoder respondsToSelector:@selector(setMeshTexture:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setMeshTexture:tex atIndex:idx];
+    }
+    if ((stages & MTLRenderStageObject) && [encoder respondsToSelector:@selector(setObjectTexture:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setObjectTexture:tex atIndex:idx];
+    }
+}
+
+static inline void compat_bind_samp(id encoder, BOOL isCompute, MTLRenderStages stages, id<MTLSamplerState> samp, NSUInteger idx) {
+    if (isCompute) {
+        if ([encoder respondsToSelector:@selector(setSamplerState:atIndex:)]) {
+            [(id<MTLComputeCommandEncoder>)encoder setSamplerState:samp atIndex:idx];
+        }
+        return;
+    }
+    if ((stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexSamplerState:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setVertexSamplerState:samp atIndex:idx];
+    }
+    if ((stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentSamplerState:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setFragmentSamplerState:samp atIndex:idx];
+    }
+    if ((stages & MTLRenderStageMesh) && [encoder respondsToSelector:@selector(setMeshSamplerState:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setMeshSamplerState:samp atIndex:idx];
+    }
+    if ((stages & MTLRenderStageObject) && [encoder respondsToSelector:@selector(setObjectSamplerState:atIndex:)]) {
+        [(id<MTLRenderCommandEncoder>)encoder setObjectSamplerState:samp atIndex:idx];
+    }
 }
 
 - (void)applyToIndex:(NSUInteger)index {
     if (index >= 32) return;
     id enc = _encoder;
-    if (!enc) return;
-    if (!(_valid_mask & (1u << index))) return;
+    if (!enc || !(_valid_mask & (1u << index))) return;
     id<MTLBuffer> buf = _buffers[index] ? _buffers[index] : mtl_dummy_buf();
     NSUInteger off = _offsets[index];
     if (!buf) buf = mtl_dummy_buf();
@@ -311,62 +285,27 @@ static char kCompatCtKey;
         if (off >= buf.length) off = 0;
         off &= ~3u;
     }
-    if (_is_compute) {
-        if ([enc respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-            [(id<MTLComputeCommandEncoder>)enc setBuffer:buf offset:off atIndex:index];
-        }
-    } else {
-        if ((_render_stages & MTLRenderStageVertex) && [enc respondsToSelector:@selector(setVertexBuffer:offset:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setVertexBuffer:buf offset:off atIndex:index];
-        }
-        if ((_render_stages & MTLRenderStageFragment) && [enc respondsToSelector:@selector(setFragmentBuffer:offset:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setFragmentBuffer:buf offset:off atIndex:index];
-        }
-    }
+    compat_bind_buf(enc, _is_compute, _render_stages, buf, off, index);
     _dirty_mask &= ~(1u << index);
 }
 
 - (void)applyTextureToIndex:(NSUInteger)index {
     if (index >= 32) return;
     id enc = _encoder;
-    if (!enc) return;
-    if (!(_texture_valid_mask & (1u << index))) return;
+    if (!enc || !(_texture_valid_mask & (1u << index))) return;
     id<MTLTexture> tex = _textures[index] ? _textures[index] : mtl_dummy_tex(0, 0);
     if (!tex) return;
-    if (_is_compute) {
-        if ([enc conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
-            [(id<MTLComputeCommandEncoder>)enc setTexture:tex atIndex:index];
-        }
-    } else {
-        if ((_render_stages & MTLRenderStageVertex) && [enc respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setVertexTexture:tex atIndex:index];
-        }
-        if ((_render_stages & MTLRenderStageFragment) && [enc respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setFragmentTexture:tex atIndex:index];
-        }
-    }
+    compat_bind_tex(enc, _is_compute, _render_stages, tex, index);
     _texture_dirty_mask &= ~(1u << index);
 }
 
 - (void)applySamplerToIndex:(NSUInteger)index {
     if (index >= 32) return;
     id enc = _encoder;
-    if (!enc) return;
-    if (!(_sampler_valid_mask & (1u << index))) return;
+    if (!enc || !(_sampler_valid_mask & (1u << index))) return;
     id<MTLSamplerState> samp = _samplers[index] ? _samplers[index] : mtl_dummy_samp();
     if (!samp) return;
-    if (_is_compute) {
-        if ([enc respondsToSelector:@selector(setSamplerState:atIndex:)]) {
-            [(id<MTLComputeCommandEncoder>)enc setSamplerState:samp atIndex:index];
-        }
-    } else {
-        if ((_render_stages & MTLRenderStageVertex) && [enc respondsToSelector:@selector(setVertexSamplerState:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setVertexSamplerState:samp atIndex:index];
-        }
-        if ((_render_stages & MTLRenderStageFragment) && [enc respondsToSelector:@selector(setFragmentSamplerState:atIndex:)]) {
-            [(id<MTLRenderCommandEncoder>)enc setFragmentSamplerState:samp atIndex:index];
-        }
-    }
+    compat_bind_samp(enc, _is_compute, _render_stages, samp, index);
     _sampler_dirty_mask &= ~(1u << index);
 }
 
@@ -385,53 +324,16 @@ static char kCompatCtKey;
             if (buf) {
                 if (off >= buf.length) off = 0;
                 off &= ~3u;
-                if (_is_compute) {
-                    if ([encoder respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-                        [(id<MTLComputeCommandEncoder>)encoder setBuffer:buf offset:off atIndex:i];
-                    }
-                } else {
-                    if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexBuffer:offset:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setVertexBuffer:buf offset:off atIndex:i];
-                    }
-                    if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentBuffer:offset:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setFragmentBuffer:buf offset:off atIndex:i];
-                    }
-                }
+                compat_bind_buf(encoder, _is_compute, _render_stages, buf, off, i);
             }
         }
         if (_texture_valid_mask & (1u << i)) {
             id<MTLTexture> tex = _textures[i] ? _textures[i] : mtl_dummy_tex(0, 0);
-            if (tex) {
-                if (_is_compute) {
-                    if ([encoder conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
-                        [(id<MTLComputeCommandEncoder>)encoder setTexture:tex atIndex:i];
-                    }
-                } else {
-                    if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setVertexTexture:tex atIndex:i];
-                    }
-                    if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setFragmentTexture:tex atIndex:i];
-                    }
-                }
-            }
+            if (tex) compat_bind_tex(encoder, _is_compute, _render_stages, tex, i);
         }
         if (_sampler_valid_mask & (1u << i)) {
             id<MTLSamplerState> samp = _samplers[i] ? _samplers[i] : mtl_dummy_samp();
-            if (samp) {
-                if (_is_compute) {
-                    if ([encoder respondsToSelector:@selector(setSamplerState:atIndex:)]) {
-                        [(id<MTLComputeCommandEncoder>)encoder setSamplerState:samp atIndex:i];
-                    }
-                } else {
-                    if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexSamplerState:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setVertexSamplerState:samp atIndex:i];
-                    }
-                    if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentSamplerState:atIndex:)]) {
-                        [(id<MTLRenderCommandEncoder>)encoder setFragmentSamplerState:samp atIndex:i];
-                    }
-                }
-            }
+            if (samp) compat_bind_samp(encoder, _is_compute, _render_stages, samp, i);
         }
     }
 }
@@ -447,27 +349,14 @@ static char kCompatCtKey;
         _dirty_mask = 0;
         id<MTLBuffer> d = mtl_dummy_buf();
         for (NSUInteger i = 0; i < 32; i++) {
-            if (mask & (1u << i)) {
-                if (_valid_mask & (1u << i)) {
-                    id<MTLBuffer> buf = _buffers[i] ? _buffers[i] : d;
-                    NSUInteger off = _offsets[i];
-                    if (!buf) buf = d;
-                    if (buf) {
-                        if (off >= buf.length) off = 0;
-                        off &= ~3u;
-                        if (_is_compute) {
-                            if ([encoder respondsToSelector:@selector(setBuffer:offset:atIndex:)]) {
-                                [(id<MTLComputeCommandEncoder>)encoder setBuffer:buf offset:off atIndex:i];
-                            }
-                        } else {
-                            if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexBuffer:offset:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setVertexBuffer:buf offset:off atIndex:i];
-                            }
-                            if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentBuffer:offset:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setFragmentBuffer:buf offset:off atIndex:i];
-                            }
-                        }
-                    }
+            if ((mask & (1u << i)) && (_valid_mask & (1u << i))) {
+                id<MTLBuffer> buf = _buffers[i] ? _buffers[i] : d;
+                NSUInteger off = _offsets[i];
+                if (!buf) buf = d;
+                if (buf) {
+                    if (off >= buf.length) off = 0;
+                    off &= ~3u;
+                    compat_bind_buf(encoder, _is_compute, _render_stages, buf, off, i);
                 }
             }
         }
@@ -476,24 +365,9 @@ static char kCompatCtKey;
         uint32_t mask = _texture_dirty_mask;
         _texture_dirty_mask = 0;
         for (NSUInteger i = 0; i < 32; i++) {
-            if (mask & (1u << i)) {
-                if (_texture_valid_mask & (1u << i)) {
-                    id<MTLTexture> tex = _textures[i] ? _textures[i] : mtl_dummy_tex(0, 0);
-                    if (tex) {
-                        if (_is_compute) {
-                            if ([encoder conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
-                                [(id<MTLComputeCommandEncoder>)encoder setTexture:tex atIndex:i];
-                            }
-                        } else {
-                            if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setVertexTexture:tex atIndex:i];
-                            }
-                            if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setFragmentTexture:tex atIndex:i];
-                            }
-                        }
-                    }
-                }
+            if ((mask & (1u << i)) && (_texture_valid_mask & (1u << i))) {
+                id<MTLTexture> tex = _textures[i] ? _textures[i] : mtl_dummy_tex(0, 0);
+                if (tex) compat_bind_tex(encoder, _is_compute, _render_stages, tex, i);
             }
         }
     }
@@ -501,24 +375,9 @@ static char kCompatCtKey;
         uint32_t mask = _sampler_dirty_mask;
         _sampler_dirty_mask = 0;
         for (NSUInteger i = 0; i < 32; i++) {
-            if (mask & (1u << i)) {
-                if (_sampler_valid_mask & (1u << i)) {
-                    id<MTLSamplerState> samp = _samplers[i] ? _samplers[i] : mtl_dummy_samp();
-                    if (samp) {
-                        if (_is_compute) {
-                            if ([encoder respondsToSelector:@selector(setSamplerState:atIndex:)]) {
-                                [(id<MTLComputeCommandEncoder>)encoder setSamplerState:samp atIndex:i];
-                            }
-                        } else {
-                            if ((_render_stages & MTLRenderStageVertex) && [encoder respondsToSelector:@selector(setVertexSamplerState:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setVertexSamplerState:samp atIndex:i];
-                            }
-                            if ((_render_stages & MTLRenderStageFragment) && [encoder respondsToSelector:@selector(setFragmentSamplerState:atIndex:)]) {
-                                [(id<MTLRenderCommandEncoder>)encoder setFragmentSamplerState:samp atIndex:i];
-                            }
-                        }
-                    }
-                }
+            if ((mask & (1u << i)) && (_sampler_valid_mask & (1u << i))) {
+                id<MTLSamplerState> samp = _samplers[i] ? _samplers[i] : mtl_dummy_samp();
+                if (samp) compat_bind_samp(encoder, _is_compute, _render_stages, samp, i);
             }
         }
     }
@@ -536,24 +395,19 @@ static char kCompatCtKey;
             if (off < mbuf.length) {
                 _buffers[index] = mbuf;
                 _offsets[index] = (NSUInteger)(off & ~3u);
-                _valid_mask |= (1u << index);
             } else {
-                id<MTLBuffer> d = mtl_dummy_buf();
-                _buffers[index] = d;
+                _buffers[index] = mtl_dummy_buf();
                 _offsets[index] = 0;
-                _valid_mask |= (1u << index);
             }
         } else {
-            id<MTLBuffer> d = mtl_dummy_buf();
-            _buffers[index] = d;
+            _buffers[index] = mtl_dummy_buf();
             _offsets[index] = 0;
-            _valid_mask |= (1u << index);
         }
     } else {
         _buffers[index] = mtl_dummy_buf();
         _offsets[index] = 0;
-        _valid_mask |= (1u << index);
     }
+    _valid_mask |= (1u << index);
     [self applyToIndex:index];
 }
 
@@ -602,8 +456,8 @@ static char kCompatCtKey;
 }
 
 - (void)bindToRenderEncoder:(id)encoder stages:(MTLRenderStages)stages {
+    _render_stages = (_encoder == encoder) ? (_render_stages | stages) : stages;
     _encoder = encoder;
-    _render_stages = stages;
     _is_compute = NO;
     if (stages & MTLRenderStageVertex) {
         s_active_vt = self;
@@ -612,6 +466,14 @@ static char kCompatCtKey;
     if (stages & MTLRenderStageFragment) {
         s_active_ft = self;
         if (encoder) objc_setAssociatedObject(encoder, &kCompatFtKey, self, OBJC_ASSOCIATION_ASSIGN);
+    }
+    if (stages & MTLRenderStageMesh) {
+        s_active_mt = self;
+        if (encoder) objc_setAssociatedObject(encoder, &kCompatMtKey, self, OBJC_ASSOCIATION_ASSIGN);
+    }
+    if (stages & MTLRenderStageObject) {
+        s_active_ot = self;
+        if (encoder) objc_setAssociatedObject(encoder, &kCompatOtKey, self, OBJC_ASSOCIATION_ASSIGN);
     }
     [self applyAllToEncoder:encoder];
 }
@@ -623,83 +485,6 @@ static char kCompatCtKey;
     s_active_ct = self;
     if (encoder) objc_setAssociatedObject(encoder, &kCompatCtKey, self, OBJC_ASSOCIATION_ASSIGN);
     [self applyAllToEncoder:encoder];
-}
-@end
-
-@implementation NSObject (MTL4DeviceExtensions)
-- (id)newPipelineDataSetSerializerWithDescriptor:(id)descriptor {
-    (void)descriptor;
-    return [NSObject new];
-}
-static id<MTLCommandQueue> s_compat_queue;
-
-- (id)newCommandBuffer {
-    if ([self respondsToSelector:@selector(commandBuffer)]) {
-        return [(id)self commandBuffer];
-    }
-    if (s_compat_queue) {
-        return [s_compat_queue commandBuffer];
-    }
-    if ([self respondsToSelector:@selector(newCommandQueue)]) {
-        id<MTLCommandQueue> q = [(id)self newCommandQueue];
-        s_compat_queue = q;
-        return [q commandBuffer];
-    }
-    return [NSObject new];
-}
-
-- (id)newCommandAllocator {
-    return [NSObject new];
-}
-
-- (id)newMTL4CommandQueueWithDescriptor:(id)descriptor error:(NSError **)error {
-    if ([self respondsToSelector:@selector(newCommandQueue)]) {
-        id<MTLCommandQueue> q = [(id)self newCommandQueue];
-        s_compat_queue = q;
-        return q;
-    }
-    if ([self conformsToProtocol:@protocol(MTLDevice)]) {
-        id<MTLDevice> dev = (id<MTLDevice>)self;
-        id<MTLCommandQueue> q = [dev newCommandQueue];
-        s_compat_queue = q;
-        return q;
-    }
-    if (error) *error = [NSError errorWithDomain:@"MTL4" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Device does not support command queue"}];
-    return nil;
-}
-
-- (id)newCommandAllocatorWithDescriptor:(id)descriptor error:(NSError **)error {
-    return [NSObject new];
-}
-
-- (id)newArgumentTableWithDescriptor:(id)descriptor error:(NSError **)error {
-    (void)descriptor; (void)error;
-    return [DmCompatArgumentTable new];
-}
-
-- (id)newCompilerWithDescriptor:(id)descriptor error:(NSError **)error {
-    (void)descriptor; (void)error;
-    return [NSObject new];
-}
-
-- (id)newCounterHeapWithDescriptor:(id)descriptor error:(NSError **)error {
-    return [NSObject new];
-}
-
-- (id)newPipelineDataSetSerializerWithDescriptor:(id)descriptor error:(NSError **)error {
-    return [NSObject new];
-}
-
-- (id)newArchiveWithURL:(id)url error:(NSError **)error {
-    return nil;
-}
-
-- (uint64_t)queryTimestampFrequency {
-    return 1000000000ULL;
-}
-
-- (NSUInteger)maximumConcurrentCompilationTaskCount {
-    return 0;
 }
 @end
 
@@ -759,16 +544,27 @@ static id<MTLCommandQueue> s_compat_queue;
 @end
 
 static char kFenceKey;
+static char kEncCbKey;
 
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wprotocol"
+void mtl_compat_tag_encoder(id enc, id cb) {
+    if (!dm_mtl3_mode()) return;
+    if (enc && cb) objc_setAssociatedObject(enc, &kEncCbKey, cb, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static inline id encoder_cb(id enc, id explicitCb) {
+    id cb = enc ? objc_getAssociatedObject(enc, &kEncCbKey) : nil;
+    if (!cb) cb = explicitCb;
+    if (!cb && enc && [enc respondsToSelector:@selector(commandBuffer)]) cb = [(id)enc commandBuffer];
+    return cb;
+}
+
 @implementation DmCompatComputeBlitEncoder {
     id<MTLCommandBuffer> _cb;
     id<MTLComputeCommandEncoder> _compute;
     id<MTLBlitCommandEncoder> _blit;
     id<MTLFence> _handoffFence;
     id<MTLFence> _pendingWaitFence;
-    id<MTL4ArgumentTable> _argTable;
+    id _argTable;
     DmCompatArgumentTable *_boundTable;
     id<MTLComputePipelineState> _pso;
     NSString *_label;
@@ -779,36 +575,13 @@ static char kFenceKey;
 - (instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)cb {
     if ((self = [super init])) {
         _cb = cb;
-        _compute = nil;
-        _blit = nil;
-        _handoffFence = nil;
-        _pendingWaitFence = nil;
-        _argTable = nil;
-        _boundTable = nil;
-        _pso = nil;
-        _label = nil;
-        _ended = NO;
-        _handoffPending = NO;
     }
     return self;
 }
 
-- (MTLDispatchType)dispatchType {
-    return MTLDispatchTypeSerial;
-}
-
-- (id<MTLDevice>)device {
-    return (id<MTLDevice>)_cb.device;
-}
-
-- (id<MTLCommandBuffer>)commandBuffer {
-    return _cb;
-}
-
-- (NSString *)label {
-    return _label;
-}
-
+- (id<MTLDevice>)device { return _cb.device; }
+- (id<MTLCommandBuffer>)commandBuffer { return _cb; }
+- (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label {
     _label = [label copy];
     if (_compute) _compute.label = label;
@@ -816,8 +589,7 @@ static char kFenceKey;
 }
 
 - (void)ensureBlit {
-    if (_ended) return;
-    if (_blit) return;
+    if (_ended || _blit) return;
     if (_compute) {
         if (!_handoffFence) _handoffFence = [_cb.device newFence];
         if (_handoffFence) {
@@ -840,8 +612,7 @@ static char kFenceKey;
 }
 
 - (void)ensureCompute {
-    if (_ended) return;
-    if (_compute) return;
+    if (_ended || _compute) return;
     if (_blit) {
         if (!_handoffFence) _handoffFence = [_cb.device newFence];
         if (_handoffFence) {
@@ -861,34 +632,20 @@ static char kFenceKey;
         [_compute waitForFence:_pendingWaitFence];
         _pendingWaitFence = nil;
     }
-    if (_pso) {
-        [_compute setComputePipelineState:_pso];
-    }
-    if (_boundTable) {
-        [_boundTable bindToComputeEncoder:_compute];
-    } else if (_argTable) {
-        DmCompatArgumentTable *t = unwrap_compat_table(_argTable);
-        if (t) [t bindToComputeEncoder:_compute];
-    }
+    if (_pso) [_compute setComputePipelineState:_pso];
+    if (_boundTable) [_boundTable bindToComputeEncoder:_compute];
 }
 
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)state {
     _pso = state;
-    if (_compute) {
-        [_compute setComputePipelineState:state];
-    }
+    if (_compute) [_compute setComputePipelineState:state];
 }
 
-- (void)setArgumentTable:(id<MTL4ArgumentTable>)table {
+- (void)setArgumentTable:(id)table {
     _argTable = table;
     DmCompatArgumentTable *t = unwrap_compat_table(table);
     _boundTable = t;
-    if (t) {
-        [t bindToComputeEncoder:self];
-    }
-    if (_compute && t) {
-        [t bindToComputeEncoder:_compute];
-    }
+    if (_compute && t) [t bindToComputeEncoder:_compute];
 }
 
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
@@ -918,622 +675,557 @@ static char kFenceKey;
     [_compute dispatchThreadgroupsWithIndirectBuffer:indirectBuffer indirectBufferOffset:indirectBufferOffset threadsPerThreadgroup:threadsPerThreadgroup];
 }
 
-- (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    [self ensureCompute];
-    [DmCompatArgumentTable ensureArgsForEncoder:_compute];
-    if ([_compute respondsToSelector:@selector(dispatchThreads:threadsPerThreadgroup:)]) {
-        [_compute dispatchThreads:threadsPerGrid threadsPerThreadgroup:threadsPerThreadgroup];
-    }
-}
-
-- (void)dispatchThreadgroupsWithIndirectBuffer:(uint64_t)indirectBuffer threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    if (!indirectBuffer) return;
-    [self ensureCompute];
-    [DmCompatArgumentTable ensureArgsForEncoder:_compute];
-    void *ind_buf = NULL;
-    uint64_t ind_off = 0;
-    if ((mtl_gpu_to_buf(indirectBuffer, 12, &ind_buf, &ind_off) || mtl_addr(indirectBuffer, 12, &ind_buf, &ind_off)) && ind_buf) {
-        id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)ind_buf;
-        if (ind_off + 12 <= mbuf.length && (ind_off & 3) == 0) {
-            [_compute dispatchThreadgroupsWithIndirectBuffer:mbuf indirectBufferOffset:ind_off threadsPerThreadgroup:threadsPerThreadgroup];
-        }
-    }
-}
-
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset size:(NSUInteger)size {
-    [self ensureBlit];
-    [_blit copyFromBuffer:sourceBuffer sourceOffset:sourceOffset toBuffer:destinationBuffer destinationOffset:destinationOffset size:size];
-}
-
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
-    [self ensureBlit];
-    [_blit copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
-}
-
-- (void)copyFromBuffer:(id<MTLBuffer>)sourceBuffer sourceOffset:(NSUInteger)sourceOffset sourceBytesPerRow:(NSUInteger)sourceBytesPerRow sourceBytesPerImage:(NSUInteger)sourceBytesPerImage sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin options:(NSUInteger)options {
-    [self ensureBlit];
-    [_blit copyFromBuffer:sourceBuffer sourceOffset:sourceOffset sourceBytesPerRow:sourceBytesPerRow sourceBytesPerImage:sourceBytesPerImage sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin options:(MTLBlitOption)options];
-}
-
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
-    [self ensureBlit];
-    [_blit copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage];
-}
-
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset destinationBytesPerRow:(NSUInteger)destinationBytesPerRow destinationBytesPerImage:(NSUInteger)destinationBytesPerImage options:(NSUInteger)options {
-    [self ensureBlit];
-    [_blit copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize toBuffer:destinationBuffer destinationOffset:destinationOffset destinationBytesPerRow:destinationBytesPerRow destinationBytesPerImage:destinationBytesPerImage options:(MTLBlitOption)options];
-}
-
-- (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin sourceSize:(MTLSize)sourceSize toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel destinationOrigin:(MTLOrigin)destinationOrigin {
-    if (!sourceTexture || !destinationTexture) return;
-    if (sourceOrigin.x + sourceSize.width > sourceTexture.width ||
-        sourceOrigin.y + sourceSize.height > sourceTexture.height ||
-        destinationOrigin.x + sourceSize.width > destinationTexture.width ||
-        destinationOrigin.y + sourceSize.height > destinationTexture.height) {
-        static int warn_bounds = 0;
-        if (warn_bounds++ < 10) {
-            fprintf(stderr, "[mtl3-blit-err] copyFromTexture out of bounds: src %lux%lu at (%lu,%lu) in %lux%lu, dst at (%lu,%lu) in %lux%lu\n",
-                    (unsigned long)sourceSize.width, (unsigned long)sourceSize.height,
-                    (unsigned long)sourceOrigin.x, (unsigned long)sourceOrigin.y,
-                    (unsigned long)sourceTexture.width, (unsigned long)sourceTexture.height,
-                    (unsigned long)destinationOrigin.x, (unsigned long)destinationOrigin.y,
-                    (unsigned long)destinationTexture.width, (unsigned long)destinationTexture.height);
-        }
-        return;
-    }
-    if (sourceTexture.pixelFormat != destinationTexture.pixelFormat) {
-        static int warn_fmt = 0;
-        if (warn_fmt++ < 10) {
-            fprintf(stderr, "[mtl3-blit-err] copyFromTexture format mismatch: src fmt %lu != dst fmt %lu\n",
-                    (unsigned long)sourceTexture.pixelFormat, (unsigned long)destinationTexture.pixelFormat);
-        }
-    }
-    [self ensureBlit];
-    [_blit copyFromTexture:sourceTexture sourceSlice:sourceSlice sourceLevel:sourceLevel sourceOrigin:sourceOrigin sourceSize:sourceSize toTexture:destinationTexture destinationSlice:destinationSlice destinationLevel:destinationLevel destinationOrigin:destinationOrigin];
-}
-
-- (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
-    [self ensureBlit];
-    [_blit fillBuffer:buffer range:range value:value];
-}
-
-- (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
-    [self ensureBlit];
-    [_blit generateMipmapsForTexture:texture];
-}
-
-- (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)after; (void)before; (void)vis;
-    if (_ended) return;
-    if (!_compute && !_blit) return;
-    DmCbFenceTracker *tracker = objc_getAssociatedObject(_cb, &kFenceKey);
-    if (!tracker && [_cb respondsToSelector:@selector(device)]) {
-        id dev = [_cb device];
-        if (dev) {
-            tracker = [[DmCbFenceTracker alloc] initWithDevice:dev];
-            if (tracker) {
-                objc_setAssociatedObject(_cb, &kFenceKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-    }
-    if (!tracker) return;
-    if (tracker->_hasUpdate && tracker->_lastUpdatingEncoder == (__bridge void *)self) return;
-
-    id dev = [_cb respondsToSelector:@selector(device)] ? [_cb device] : nil;
-    id<MTLFence> f = [tracker allocUpdateFenceOnDevice:dev];
-    if (f) {
-        if (_compute) {
-            [_compute updateFence:f];
-        } else if (_blit) {
-            [_blit updateFence:f];
-        }
-        tracker->_hasUpdate = YES;
-        tracker->_lastUpdatingEncoder = (__bridge void *)self;
-        tracker->_lastWaitingEncoder = NULL;
-    }
-}
-
-- (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)after; (void)before; (void)vis;
-    if (_ended) return;
-    DmCbFenceTracker *tracker = objc_getAssociatedObject(_cb, &kFenceKey);
-    if (!tracker || !tracker->_hasUpdate) return;
-    if (tracker->_lastUpdatingEncoder == (__bridge void *)self) return;
-    if (tracker->_lastWaitingEncoder == (__bridge void *)self) return;
-
-    id<MTLFence> f = [tracker currentWaitFence];
-    if (f) {
-        if (_compute) {
-            [_compute waitForFence:f];
-        } else if (_blit) {
-            [_blit waitForFence:f];
-        } else {
-            _pendingWaitFence = f;
-        }
-        tracker->_lastWaitingEncoder = (__bridge void *)self;
-    }
-}
-
-- (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)vis;
-    if (_compute && [_compute respondsToSelector:@selector(memoryBarrierWithScope:)]) {
-        [_compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-    }
-}
-
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity intoHeap:(id)heap atIndex:(NSUInteger)index {
-    (void)granularity; (void)heap; (void)index;
-}
-
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
-    if (_compute) {
-        [_compute endEncoding];
-        _compute = nil;
-    }
-    if (_blit) {
-        [_blit endEncoding];
-        _blit = nil;
-    }
+    if (_compute) { [_compute endEncoding]; _compute = nil; }
+    if (_blit) { [_blit endEncoding]; _blit = nil; }
     [DmCompatArgumentTable notifyEncoderEnded:self];
 }
-
-- (id)forwardingTargetForSelector:(SEL)aSelector {
-    [self ensureCompute];
-    return _compute;
-}
-
-- (BOOL)respondsToSelector:(SEL)aSelector {
-    if ([super respondsToSelector:aSelector]) return YES;
-    struct objc_method_description desc = protocol_getMethodDescription(@protocol(MTLComputeCommandEncoder), aSelector, YES, YES);
-    if (desc.name != NULL) return YES;
-    desc = protocol_getMethodDescription(@protocol(MTLComputeCommandEncoder), aSelector, NO, YES);
-    if (desc.name != NULL) return YES;
-    desc = protocol_getMethodDescription(@protocol(MTLBlitCommandEncoder), aSelector, YES, YES);
-    if (desc.name != NULL) return YES;
-    desc = protocol_getMethodDescription(@protocol(MTLBlitCommandEncoder), aSelector, NO, YES);
-    if (desc.name != NULL) return YES;
-    return NO;
-}
-
 @end
-#pragma clang diagnostic pop
 
-static char kEncCbKey;
-void mtl_compat_tag_encoder(id enc, id cb) {
-    if (enc && cb) objc_setAssociatedObject(enc, &kEncCbKey, cb, OBJC_ASSOCIATION_ASSIGN);
+#if DM_HAVE_MTL4_SDK
+static inline MTLStages dm_to_mtl_stages(unsigned m) API_AVAILABLE(ios(26.0), macos(26.0)) {
+    if ((m & DM_STAGE_ALL) == DM_STAGE_ALL) return MTLStageAll;
+    MTLStages s = 0;
+    if (m & DM_STAGE_VERTEX) s |= MTLStageVertex;
+    if (m & DM_STAGE_MESH) s |= MTLStageMesh;
+    if (m & DM_STAGE_FRAGMENT) s |= MTLStageFragment;
+    if (m & DM_STAGE_DISPATCH) s |= MTLStageDispatch;
+    if (m & DM_STAGE_BLIT) s |= MTLStageBlit;
+    return s;
+}
+static inline MTL4VisibilityOptions dm_to_mtl4_vis(unsigned v) API_AVAILABLE(ios(26.0), macos(26.0)) {
+    MTL4VisibilityOptions o = MTL4VisibilityOptionNone;
+    if (v & DM_VIS_DEVICE) o |= MTL4VisibilityOptionDevice;
+    if (v & DM_VIS_ALIAS) o |= MTL4VisibilityOptionResourceAlias;
+    return o;
+}
+#endif
+
+id dm_alloc_new(id<MTLDevice> dev, NSString *label, NSError **err) {
+    if (dm_mtl3_mode()) {
+        (void)dev; (void)label; (void)err;
+        return [DmCompatAllocator new];
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
+        if (label) ad.label = label;
+        return [dev newCommandAllocatorWithDescriptor:ad error:err];
+    }
+#endif
+    return nil;
 }
 
-@implementation NSObject (MTL4CompatObject)
-- (void)beginCommandBufferWithAllocator:(id)allocator { (void)allocator; }
-- (void)endCommandBuffer {}
-
-- (void)barrierAfterStages:(NSUInteger)after beforeQueueStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)after; (void)before; (void)vis;
-    id cb = objc_getAssociatedObject(self, &kEncCbKey);
-    if (!cb && [self respondsToSelector:@selector(commandBuffer)]) cb = [(id)self commandBuffer];
-    if (!cb) {
-        static int warn_fence = 0;
-        if (warn_fence++ < 16) fprintf(stderr, "[mtl3-fence-err] encoder %s has no commandBuffer for fence tracking\n", object_getClassName(self));
-        return;
+void dm_alloc_reset(id alloc) {
+    if (!alloc || dm_mtl3_mode()) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandAllocator>)alloc reset];
     }
-    DmCbFenceTracker *tracker = objc_getAssociatedObject(cb, &kFenceKey);
-    if (!tracker && [cb respondsToSelector:@selector(device)]) {
-        id dev = [cb device];
-        if (dev) {
-            tracker = [[DmCbFenceTracker alloc] initWithDevice:dev];
-            if (tracker) {
-                objc_setAssociatedObject(cb, &kFenceKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#endif
+}
+
+uint64_t dm_alloc_size(id alloc) {
+    if (!alloc || dm_mtl3_mode()) return 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        return [(id<MTL4CommandAllocator>)alloc allocatedSize];
+    }
+#endif
+    return 0;
+}
+
+id dm_arg_table_new(id<MTLDevice> dev, NSUInteger maxBuf, NSUInteger maxTex, NSUInteger maxSamp, NSError **err) {
+    if (dm_mtl3_mode()) {
+        (void)dev; (void)maxBuf; (void)maxTex; (void)maxSamp; (void)err;
+        return [DmCompatArgumentTable new];
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new];
+        d.maxBufferBindCount = maxBuf;
+        d.maxTextureBindCount = maxTex;
+        d.maxSamplerStateBindCount = maxSamp;
+        return [dev newArgumentTableWithDescriptor:d error:err];
+    }
+#endif
+    return nil;
+}
+
+id dm_rp_new(void) {
+    if (dm_mtl3_mode()) return [MTLRenderPassDescriptor new];
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        return [MTL4RenderPassDescriptor new];
+    }
+#endif
+    return [MTLRenderPassDescriptor new];
+}
+
+id dm_cb_new(id<MTLDevice> dev, id queue, id res) {
+    if (dm_mtl3_mode()) {
+        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)queue commandBuffer];
+#if DM_HAVE_RESIDENCY_SDK
+        if (@available(iOS 18.0, macOS 15.0, *)) {
+            if (res && [cb respondsToSelector:@selector(useResidencySet:)]) {
+                [cb useResidencySet:(id<MTLResidencySet>)res];
             }
         }
+#else
+        (void)res;
+#endif
+        return cb;
     }
-    if (!tracker) return;
-    if (tracker->_hasUpdate && tracker->_lastUpdatingEncoder == (__bridge void *)self) return;
-    
-    id dev = [cb respondsToSelector:@selector(device)] ? [cb device] : nil;
-    id<MTLFence> f = [tracker allocUpdateFenceOnDevice:dev];
-    if (f) {
-        if ([self respondsToSelector:@selector(updateFence:afterStages:)]) {
-            [(id<MTLRenderCommandEncoder>)self updateFence:f afterStages:MTLRenderStageFragment];
-        } else if ([self respondsToSelector:@selector(updateFence:)]) {
-            [(id<MTLComputeCommandEncoder>)self updateFence:f];
-        } else {
-            return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+        if (res && [cb respondsToSelector:@selector(useResidencySet:)]) {
+            [(id<MTLCommandBuffer>)cb useResidencySet:(id<MTLResidencySet>)res];
         }
-        tracker->_hasUpdate = YES;
-        tracker->_lastUpdatingEncoder = (__bridge void *)self;
-        tracker->_lastWaitingEncoder = NULL;
+        return cb;
     }
+#endif
+    (void)dev; (void)queue; (void)res;
+    return nil;
 }
-- (void)barrierAfterEncoderStages:(NSUInteger)after beforeEncoderStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)vis;
-    if ([self respondsToSelector:@selector(memoryBarrierWithScope:afterStages:beforeStages:)]) {
-        [(id<MTLRenderCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:MTLRenderStageFragment beforeStages:MTLRenderStageVertex];
-    } else if ([self respondsToSelector:@selector(memoryBarrierWithScope:)]) {
-        [(id<MTLComputeCommandEncoder>)self memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+
+void dm_cb_begin(id cb, id alloc) {
+    if (!cb || dm_mtl3_mode()) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandBuffer>)cb beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)alloc];
     }
+#else
+    (void)alloc;
+#endif
 }
-- (void)barrierAfterQueueStages:(NSUInteger)after beforeStages:(NSUInteger)before visibilityOptions:(NSUInteger)vis {
-    (void)after; (void)before; (void)vis;
-    id cb = objc_getAssociatedObject(self, &kEncCbKey);
-    if (!cb && [self respondsToSelector:@selector(commandBuffer)]) cb = [(id)self commandBuffer];
-    if (!cb) {
-        static int warn_fence = 0;
-        if (warn_fence++ < 16) fprintf(stderr, "[mtl3-fence-err] encoder %s has no commandBuffer for fence tracking\n", object_getClassName(self));
+
+void dm_cb_end(id cb) {
+    if (!cb || dm_mtl3_mode()) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandBuffer>)cb endCommandBuffer];
+    }
+#endif
+}
+
+id dm_cb_render_encoder(id cb, id rp) {
+    if (!cb) return nil;
+    if (dm_mtl3_mode()) {
+        id<MTLRenderCommandEncoder> enc = [(id<MTLCommandBuffer>)cb renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)rp];
+        mtl_compat_tag_encoder(enc, cb);
+        return enc;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        return [(id<MTL4CommandBuffer>)cb renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)rp];
+    }
+#endif
+    return nil;
+}
+
+id dm_commit_opts_new(void) {
+    if (dm_mtl3_mode()) return [DmCompatCommitOptions new];
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        return [MTL4CommitOptions new];
+    }
+#endif
+    return nil;
+}
+
+void dm_commit_opts_add(id opts, DmCommitFeedbackBlock block) {
+    if (!opts || !block) return;
+    if (dm_mtl3_mode()) {
+        [(DmCompatCommitOptions *)opts addFeedbackHandlerBlock:block];
         return;
     }
-    DmCbFenceTracker *tracker = objc_getAssociatedObject(cb, &kFenceKey);
-    if (!tracker || !tracker->_hasUpdate || tracker->_readyWaitIdx < 0) return;
-    if (tracker->_lastUpdatingEncoder == (__bridge void *)self) return;
-    if (tracker->_lastWaitingEncoder == (__bridge void *)self) return;
-    
-    id<MTLFence> f = [tracker currentWaitFence];
-    if (f) {
-        if ([self respondsToSelector:@selector(waitForFence:beforeStages:)]) {
-            [(id<MTLRenderCommandEncoder>)self waitForFence:f beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
-        } else if ([self respondsToSelector:@selector(waitForFence:)]) {
-            [(id<MTLComputeCommandEncoder>)self waitForFence:f];
-        } else {
-            return;
-        }
-        tracker->_lastWaitingEncoder = (__bridge void *)self;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        DmCommitFeedbackBlock copyBlock = [block copy];
+        [(MTL4CommitOptions *)opts addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            copyBlock(f.error, f.GPUStartTime, f.GPUEndTime);
+        }];
     }
+#endif
 }
-- (void)setArgumentTable:(id)table {
-    DmCompatArgumentTable *t = unwrap_compat_table(table);
-    if (t) [t bindToComputeEncoder:self];
-}
-- (void)setArgumentTable:(id)table atStages:(MTLRenderStages)stages {
-    DmCompatArgumentTable *t = unwrap_compat_table(table);
-    if (t) [t bindToRenderEncoder:self stages:stages];
-}
-- (void)commit:(id const *)buffers count:(NSUInteger)count options:(id)options {
-    NSArray *handlers = nil;
-    if ([options isKindOfClass:[MTL4CommitOptions class]]) {
-        MTL4CommitOptions *opt = (MTL4CommitOptions *)options;
-        if (opt->_handlers.count > 0) {
-            handlers = [opt->_handlers copy];
+
+void dm_q_commit(id queue, id const *cbs, NSUInteger count, id opts) {
+    if (dm_mtl3_mode()) {
+        NSArray *handlers = nil;
+        if (opts && [opts isKindOfClass:[DmCompatCommitOptions class]]) {
+            DmCompatCommitOptions *opt = (DmCompatCommitOptions *)opts;
+            if (opt->_handlers.count > 0) handlers = [opt->_handlers copy];
         }
-    }
-    BOOL dispatched = NO;
-    for (NSUInteger i = 0; i < count; i++) {
-        id b = buffers[i];
-        if ([b respondsToSelector:@selector(addCompletedHandler:)]) {
+        BOOL dispatched = NO;
+        for (NSUInteger i = 0; i < count; i++) {
+            id<MTLCommandBuffer> b = (id<MTLCommandBuffer>)cbs[i];
+            if (!b) continue;
             BOOL isLast = (i + 1 == count);
             BOOL hasHandlers = (isLast && handlers.count > 0);
             if (hasHandlers) dispatched = YES;
             [b addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                 if (cb.status == MTLCommandBufferStatusError || cb.error) {
                     fprintf(stderr, "[mtl3-cb-err] command buffer %p error (status=%ld): %s\n",
-                            cb, (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "unknown error");
+                            (__bridge void *)cb, (long)cb.status,
+                            cb.error ? cb.error.localizedDescription.UTF8String : "unknown error");
                 }
                 if (hasHandlers) {
                     @autoreleasepool {
-                        MTL4CommitFeedbackImpl *f = [MTL4CommitFeedbackImpl new];
-                        f.error = cb.error;
-                        f.GPUStartTime = cb.GPUStartTime;
-                        f.GPUEndTime = cb.GPUEndTime;
-                        for (void (^h)(id<MTL4CommitFeedback>) in handlers) {
-                            h(f);
+                        for (DmCommitFeedbackBlock h in handlers) {
+                            h(cb.error, cb.GPUStartTime, cb.GPUEndTime);
                         }
                     }
                 }
             }];
-        }
-        if ([b respondsToSelector:@selector(commit)]) {
             [b commit];
         }
-    }
-    if (handlers.count > 0 && !dispatched) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            MTL4CommitFeedbackImpl *f = [MTL4CommitFeedbackImpl new];
-            for (void (^h)(id<MTL4CommitFeedback>) in handlers) {
-                h(f);
-            }
-        });
-    }
-}
-- (void)commit:(id const *)buffers count:(NSUInteger)count {
-    for (NSUInteger i = 0; i < count; i++) {
-        id b = buffers[i];
-        if ([b respondsToSelector:@selector(addCompletedHandler:)]) {
-            [b addCompletedHandler:^(id<MTLCommandBuffer> cb) {
-                if (cb.status == MTLCommandBufferStatusError || cb.error) {
-                    fprintf(stderr, "[mtl3-cb-err] (no-opt) command buffer %p error (status=%ld): %s\n",
-                            cb, (long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "unknown error");
+        if (handlers.count > 0 && !dispatched) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+                @autoreleasepool {
+                    for (DmCommitFeedbackBlock h in handlers) h(nil, 0.0, 0.0);
                 }
-            }];
+            });
         }
-        if ([b respondsToSelector:@selector(commit)]) {
-            [b commit];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (opts) {
+            [(id<MTL4CommandQueue>)queue commit:(id<MTL4CommandBuffer> const *)cbs count:count options:(MTL4CommitOptions *)opts];
+        } else {
+            [(id<MTL4CommandQueue>)queue commit:(id<MTL4CommandBuffer> const *)cbs count:count];
         }
     }
+#endif
 }
-- (void)waitForDrawable:(id)dr { (void)dr; }
-- (void)signalDrawable:(id)dr { (void)dr; }
 
-- (void)signalEvent:(id)event value:(uint64_t)value {
-    if (!event) return;
-    if ([self respondsToSelector:@selector(commandBuffer)]) {
+void dm_q_add_residency(id queue, id res) {
+    if (!queue || !res) return;
+    if (dm_mtl3_mode()) {
+#if DM_HAVE_RESIDENCY_SDK
+        if (@available(iOS 18.0, macOS 15.0, *)) {
+            if ([queue respondsToSelector:@selector(addResidencySet:)]) {
+                [(id<MTLCommandQueue>)queue addResidencySet:(id<MTLResidencySet>)res];
+            }
+        }
+#endif
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if ([queue respondsToSelector:@selector(addResidencySet:)]) {
+            [(id<MTL4CommandQueue>)queue addResidencySet:(id<MTLResidencySet>)res];
+        }
+    }
+#endif
+}
+
+void dm_q_signal(id queue, id<MTLSharedEvent> ev, uint64_t val) {
+    if (!queue || !ev) return;
+    if (dm_mtl3_mode()) {
         @autoreleasepool {
-            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)self commandBuffer];
+            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)queue commandBuffer];
             if (cb) {
-                [cb encodeSignalEvent:(id<MTLEvent>)event value:value];
+                [cb encodeSignalEvent:ev value:val];
                 [cb commit];
                 return;
             }
         }
+        ev.signaledValue = val;
+        return;
     }
-    if ([event respondsToSelector:@selector(setSignaledValue:)]) {
-        ((id<MTLSharedEvent>)event).signaledValue = value;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandQueue>)queue signalEvent:ev value:val];
     }
+#endif
 }
-- (void)waitForEvent:(id)event value:(uint64_t)value {
-    if (!event || ![self respondsToSelector:@selector(commandBuffer)]) return;
-    @autoreleasepool {
-        id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)self commandBuffer];
-        if (cb) {
-            [cb encodeWaitForEvent:(id<MTLEvent>)event value:value];
-            [cb commit];
-        }
-    }
-}
-- (void)updateTextureMappings:(id)texture heap:(id)heap operations:(const void *)operations count:(NSUInteger)count {
-    (void)texture; (void)heap; (void)operations; (void)count;
-}
-- (double)GPUStartTime { return 0.0; }
-- (double)GPUEndTime { return 0.0; }
-- (NSUInteger)maxCompatiblePlacementSparsePageSize { return 0; }
-- (void)setMaxCompatiblePlacementSparsePageSize:(NSUInteger)size { (void)size; }
-- (NSUInteger)placementSparsePageSize { return 0; }
-- (void)setPlacementSparsePageSize:(NSUInteger)size { (void)size; }
-- (NSUInteger)reductionMode { return 0; }
-- (void)setReductionMode:(NSUInteger)mode { (void)mode; }
-- (id)computeFunctionDescriptor { return nil; }
-- (void)setComputeFunctionDescriptor:(id)fd { (void)fd; }
-- (id)meshFunctionDescriptor { return nil; }
-- (void)setMeshFunctionDescriptor:(id)fd { (void)fd; }
-- (id)vertexFunctionDescriptor { return nil; }
-- (void)setVertexFunctionDescriptor:(id)fd { (void)fd; }
-- (id)fragmentFunctionDescriptor { return nil; }
-- (void)setFragmentFunctionDescriptor:(id)fd { (void)fd; }
-- (id)objectFunctionDescriptor { return nil; }
-- (void)setObjectFunctionDescriptor:(id)fd { (void)fd; }
-- (NSUInteger)alphaToCoverageState { return 0; }
-- (void)setAlphaToCoverageState:(NSUInteger)state { (void)state; }
-- (NSUInteger)blendingState { return 0; }
-- (void)setBlendingState:(NSUInteger)state { (void)state; }
-- (NSUInteger)colorTextureUsage { return 0; }
-- (void)setColorTextureUsage:(NSUInteger)u { (void)u; }
-- (NSUInteger)depthTextureUsage { return 0; }
-- (void)setDepthTextureUsage:(NSUInteger)u { (void)u; }
-- (NSUInteger)motionTextureUsage { return 0; }
-- (void)setMotionTextureUsage:(NSUInteger)u { (void)u; }
-- (NSUInteger)outputTextureUsage { return 0; }
-- (void)setOutputTextureUsage:(NSUInteger)u { (void)u; }
-- (id)colorTexture { return nil; }
-- (void)setColorTexture:(id)t { (void)t; }
-- (id)depthTexture { return nil; }
-- (void)setDepthTexture:(id)t { (void)t; }
-- (id)motionTexture { return nil; }
-- (void)setMotionTexture:(id)t { (void)t; }
-- (id)outputTexture { return nil; }
-- (void)setOutputTexture:(id)t { (void)t; }
-- (id)exposureTexture { return nil; }
-- (void)setExposureTexture:(id)t { (void)t; }
-- (NSUInteger)inputContentWidth { return 0; }
-- (void)setInputContentWidth:(NSUInteger)w { (void)w; }
-- (NSUInteger)inputContentHeight { return 0; }
-- (void)setInputContentHeight:(NSUInteger)h { (void)h; }
-- (NSUInteger)colorContentOffsetX { return 0; }
-- (void)setColorContentOffsetX:(NSUInteger)x { (void)x; }
-- (NSUInteger)colorContentOffsetY { return 0; }
-- (void)setColorContentOffsetY:(NSUInteger)y { (void)y; }
-- (NSUInteger)depthContentOffsetX { return 0; }
-- (void)setDepthContentOffsetX:(NSUInteger)x { (void)x; }
-- (NSUInteger)depthContentOffsetY { return 0; }
-- (void)setDepthContentOffsetY:(NSUInteger)y { (void)y; }
-- (NSUInteger)motionContentOffsetX { return 0; }
-- (void)setMotionContentOffsetX:(NSUInteger)x { (void)x; }
-- (NSUInteger)motionContentOffsetY { return 0; }
-- (void)setMotionContentOffsetY:(NSUInteger)y { (void)y; }
-- (NSUInteger)outputOffsetX { return 0; }
-- (void)setOutputOffsetX:(NSUInteger)x { (void)x; }
-- (NSUInteger)outputOffsetY { return 0; }
-- (void)setOutputOffsetY:(NSUInteger)y { (void)y; }
-- (float)motionVectorScaleX { return 0.0f; }
-- (void)setMotionVectorScaleX:(float)s { (void)s; }
-- (float)motionVectorScaleY { return 0.0f; }
-- (void)setMotionVectorScaleY:(float)s { (void)s; }
-- (float)jitterOffsetX { return 0.0f; }
-- (void)setJitterOffsetX:(float)o { (void)o; }
-- (float)jitterOffsetY { return 0.0f; }
-- (void)setJitterOffsetY:(float)o { (void)o; }
-- (float)preExposure { return 0.0f; }
-- (void)setPreExposure:(float)p { (void)p; }
-- (BOOL)depthReversed { return NO; }
-- (void)setDepthReversed:(BOOL)r { (void)r; }
-- (void)setReset:(BOOL)r { (void)r; }
-- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error {
-    (void)url; (void)error;
-    return YES;
-}
-- (void)encodeToCommandBuffer:(id)commandBuffer { (void)commandBuffer; }
-- (id)residencySet { return nil; }
-- (NSUInteger)allocatedSize { return 0; }
-- (void)reset {}
-- (void)invalidateCounterRange:(NSRange)range { (void)range; }
-- (NSData *)resolveCounterRange:(NSRange)range { (void)range; return nil; }
-- (id)newRenderPipelineStateWithDescriptor:(id)descriptor error:(NSError **)error {
-    if (error) *error = [NSError errorWithDomain:@"MTL4" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Archive not supported on iOS 18"}];
-    return nil;
-}
-- (id)newComputePipelineStateWithDescriptor:(id)descriptor error:(NSError **)error {
-    if (error) *error = [NSError errorWithDomain:@"MTL4" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"Archive not supported on iOS 18"}];
-    return nil;
-}
-- (void)dispatchThreadgroupsWithIndirectBuffer:(uint64_t)indirectBuffer threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup {
-    if (!indirectBuffer) return;
-    [DmCompatArgumentTable ensureArgsForEncoder:self];
-    void *ind_buf = NULL;
-    uint64_t ind_off = 0;
-    if ((mtl_gpu_to_buf(indirectBuffer, 12, &ind_buf, &ind_off) || mtl_addr(indirectBuffer, 12, &ind_buf, &ind_off)) && ind_buf) {
-        id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)ind_buf;
-        if (ind_off + 12 <= mbuf.length && (ind_off & 3) == 0) {
-            if ([self respondsToSelector:@selector(dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:)]) {
-                [(id<MTLComputeCommandEncoder>)self dispatchThreadgroupsWithIndirectBuffer:mbuf indirectBufferOffset:ind_off threadsPerThreadgroup:threadsPerThreadgroup];
+
+void dm_q_wait(id queue, id<MTLSharedEvent> ev, uint64_t val) {
+    if (!queue || !ev) return;
+    if (dm_mtl3_mode()) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [(id<MTLCommandQueue>)queue commandBuffer];
+            if (cb) {
+                [cb encodeWaitForEvent:ev value:val];
+                [cb commit];
             }
         }
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandQueue>)queue waitForEvent:ev value:val];
+    }
+#endif
+}
+
+void dm_q_wait_drawable(id queue, id<CAMetalDrawable> dr) {
+    if (!queue || !dr || dm_mtl3_mode()) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandQueue>)queue waitForDrawable:dr];
+    }
+#endif
+}
+
+void dm_q_signal_drawable(id queue, id<CAMetalDrawable> dr) {
+    if (!queue || !dr || dm_mtl3_mode()) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandQueue>)queue signalDrawable:dr];
+    }
+#endif
+}
+
+void dm_compat_bar_queue(id explicitCb, id enc) {
+    if (!enc) return;
+    id cb = encoder_cb(enc, explicitCb);
+    if (!cb) return;
+    DmCbFenceTracker *tracker = objc_getAssociatedObject(cb, &kFenceKey);
+    if (!tracker || !tracker->_hasUpdate || tracker->_readyWaitIdx < 0) return;
+    if (tracker->_lastUpdatingEncoder == (__bridge void *)enc) return;
+    if (tracker->_lastWaitingEncoder == (__bridge void *)enc) return;
+    id<MTLFence> f = [tracker currentWaitFence];
+    if (!f) return;
+    if ([enc respondsToSelector:@selector(waitForFence:beforeStages:)]) {
+        [(id<MTLRenderCommandEncoder>)enc waitForFence:f beforeStages:MTLRenderStageVertex | MTLRenderStageObject | MTLRenderStageMesh | MTLRenderStageFragment];
+    } else if ([enc respondsToSelector:@selector(waitForFence:)]) {
+        [(id<MTLComputeCommandEncoder>)enc waitForFence:f];
+    } else {
+        return;
+    }
+    tracker->_lastWaitingEncoder = (__bridge void *)enc;
+}
+
+void dm_compat_bar_after(id explicitCb, id enc) {
+    if (!enc) return;
+    id cb = encoder_cb(enc, explicitCb);
+    if (!cb) return;
+    DmCbFenceTracker *tracker = objc_getAssociatedObject(cb, &kFenceKey);
+    if (!tracker && [cb respondsToSelector:@selector(device)]) {
+        id dev = [cb device];
+        if (dev) {
+            tracker = [[DmCbFenceTracker alloc] initWithDevice:dev];
+            if (tracker) objc_setAssociatedObject(cb, &kFenceKey, tracker, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (!tracker) return;
+    if (tracker->_hasUpdate && tracker->_lastUpdatingEncoder == (__bridge void *)enc) return;
+    id dev = [cb respondsToSelector:@selector(device)] ? [cb device] : nil;
+    id<MTLFence> f = [tracker allocUpdateFenceOnDevice:dev];
+    if (!f) return;
+    if ([enc respondsToSelector:@selector(updateFence:afterStages:)]) {
+        [(id<MTLRenderCommandEncoder>)enc updateFence:f afterStages:MTLRenderStageFragment];
+    } else if ([enc respondsToSelector:@selector(updateFence:)]) {
+        [(id<MTLComputeCommandEncoder>)enc updateFence:f];
+    } else {
+        return;
+    }
+    tracker->_hasUpdate = YES;
+    tracker->_lastUpdatingEncoder = (__bridge void *)enc;
+    tracker->_lastWaitingEncoder = NULL;
+}
+
+void dm_compat_bar_encoder(id enc, unsigned afterStages, unsigned beforeStages) {
+    if (!enc) return;
+    if ([enc respondsToSelector:@selector(memoryBarrierWithScope:afterStages:beforeStages:)]) {
+        MTLRenderStages a = 0, b = 0;
+        if (afterStages & DM_STAGE_VERTEX) a |= MTLRenderStageVertex;
+        if (afterStages & DM_STAGE_FRAGMENT) a |= MTLRenderStageFragment;
+        if (beforeStages & DM_STAGE_VERTEX) b |= MTLRenderStageVertex;
+        if (beforeStages & DM_STAGE_FRAGMENT) b |= MTLRenderStageFragment;
+        if (!a) a = MTLRenderStageFragment;
+        if (!b) b = MTLRenderStageVertex;
+        [(id<MTLRenderCommandEncoder>)enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures afterStages:a beforeStages:b];
+    } else if ([enc respondsToSelector:@selector(memoryBarrierWithScope:)]) {
+        [(id<MTLComputeCommandEncoder>)enc memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
     }
 }
-- (void)drawPrimitives:(MTLPrimitiveType)primitiveType indirectBuffer:(uint64_t)indirectBuffer {
-    if (!indirectBuffer) return;
-    [DmCompatArgumentTable ensureArgsForEncoder:self];
+
+void dm_mtl4_bar_queue(id enc, unsigned afterStages, unsigned beforeStages, unsigned visFlags) {
+    if (!enc) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandEncoder>)enc barrierAfterQueueStages:dm_to_mtl_stages(afterStages)
+                                                beforeStages:dm_to_mtl_stages(beforeStages)
+                                           visibilityOptions:dm_to_mtl4_vis(visFlags)];
+    }
+#else
+    (void)afterStages; (void)beforeStages; (void)visFlags;
+#endif
+}
+
+void dm_mtl4_bar_after(id enc, unsigned afterStages, unsigned beforeQueueStages, unsigned visFlags) {
+    if (!enc) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandEncoder>)enc barrierAfterStages:dm_to_mtl_stages(afterStages)
+                                       beforeQueueStages:dm_to_mtl_stages(beforeQueueStages)
+                                       visibilityOptions:dm_to_mtl4_vis(visFlags)];
+    }
+#else
+    (void)afterStages; (void)beforeQueueStages; (void)visFlags;
+#endif
+}
+
+void dm_mtl4_bar_encoder(id enc, unsigned afterStages, unsigned beforeStages, unsigned visFlags) {
+    if (!enc) return;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4CommandEncoder>)enc barrierAfterEncoderStages:dm_to_mtl_stages(afterStages)
+                                           beforeEncoderStages:dm_to_mtl_stages(beforeStages)
+                                             visibilityOptions:dm_to_mtl4_vis(visFlags)];
+    }
+#else
+    (void)afterStages; (void)beforeStages; (void)visFlags;
+#endif
+}
+
+void dm_tbl_set_addr_real(id tbl, uint64_t gpu, NSUInteger idx) {
+    if (!tbl) return;
+    if (dm_mtl3_mode()) {
+        [(DmCompatArgumentTable *)tbl setAddress:gpu atIndex:idx];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4ArgumentTable>)tbl setAddress:gpu atIndex:idx];
+    }
+#endif
+}
+
+void dm_tbl_set_tex_real(id tbl, uint64_t rid, NSUInteger idx) {
+    if (!tbl) return;
+    if (dm_mtl3_mode()) {
+        [(DmCompatArgumentTable *)tbl setTexture:(MTLResourceID){rid} atIndex:idx];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4ArgumentTable>)tbl setTexture:(MTLResourceID){rid} atIndex:idx];
+    }
+#endif
+}
+
+void dm_tbl_set_samp_real(id tbl, uint64_t rid, NSUInteger idx) {
+    if (!tbl) return;
+    if (dm_mtl3_mode()) {
+        [(DmCompatArgumentTable *)tbl setSamplerState:(MTLResourceID){rid} atIndex:idx];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4ArgumentTable>)tbl setSamplerState:(MTLResourceID){rid} atIndex:idx];
+    }
+#endif
+}
+
+void dm_r_set_table_real(id enc, id tbl, MTLRenderStages stages) {
+    if (!enc) return;
+    if (dm_mtl3_mode()) {
+        DmCompatArgumentTable *t = unwrap_compat_table(tbl);
+        if (t) [t bindToRenderEncoder:enc stages:stages];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4RenderCommandEncoder>)enc setArgumentTable:(id<MTL4ArgumentTable>)tbl atStages:stages];
+    }
+#endif
+}
+
+void dm_c_set_table_real(id enc, id tbl) {
+    if (!enc) return;
+    if (dm_mtl3_mode()) {
+        DmCompatArgumentTable *t = unwrap_compat_table(tbl);
+        if (t) [t bindToComputeEncoder:enc];
+        return;
+    }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        [(id<MTL4ComputeCommandEncoder>)enc setArgumentTable:(id<MTL4ArgumentTable>)tbl];
+    }
+#endif
+}
+
+void dm_compat_ensure_args(id enc) {
+    if (dm_mtl3_mode() && enc) [DmCompatArgumentTable ensureArgsForEncoder:enc];
+}
+
+void dm_compat_notify_end(id enc) {
+    if (dm_mtl3_mode() && enc) [DmCompatArgumentTable notifyEncoderEnded:enc];
+}
+
+void dm_compat_r_draw_ind(id enc, MTLPrimitiveType p, uint64_t ind) {
+    if (!enc || !ind) return;
+    [DmCompatArgumentTable ensureArgsForEncoder:enc];
     void *ind_buf = NULL;
     uint64_t ind_off = 0;
-    if ((mtl_gpu_to_buf(indirectBuffer, 16, &ind_buf, &ind_off) || mtl_addr(indirectBuffer, 16, &ind_buf, &ind_off)) && ind_buf) {
+    if ((mtl_gpu_to_buf(ind, 16, &ind_buf, &ind_off) || mtl_addr(ind, 16, &ind_buf, &ind_off)) && ind_buf) {
         id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)ind_buf;
         if (ind_off + 16 <= mbuf.length && (ind_off & 3) == 0) {
-            if ([self respondsToSelector:@selector(drawPrimitives:indirectBuffer:indirectBufferOffset:)]) {
-                [(id<MTLRenderCommandEncoder>)self drawPrimitives:primitiveType indirectBuffer:mbuf indirectBufferOffset:ind_off];
-            }
+            [(id<MTLRenderCommandEncoder>)enc drawPrimitives:p indirectBuffer:mbuf indirectBufferOffset:ind_off];
         }
     }
 }
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(uint64_t)indexBuffer indexBufferLength:(NSUInteger)indexBufferLength instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance {
-    if (!indexCount || !indexBuffer || !indexBufferLength || !instanceCount) return;
-    [DmCompatArgumentTable ensureArgsForEncoder:self];
+
+void dm_compat_r_draw_idx(id enc, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) {
+    if (!enc || !n || !gpu || !len || !i) return;
+    [DmCompatArgumentTable ensureArgsForEncoder:enc];
     void *buf = NULL;
     uint64_t off = 0;
-    NSUInteger isz = (indexType == MTLIndexTypeUInt16 ? 2 : 4);
-    NSUInteger min_len = indexCount * isz;
-    if ((mtl_gpu_to_buf(indexBuffer, indexBufferLength, &buf, &off) || mtl_gpu_to_buf(indexBuffer, min_len, &buf, &off) || mtl_addr(indexBuffer, indexBufferLength, &buf, &off) || mtl_addr(indexBuffer, min_len, &buf, &off)) && buf) {
+    NSUInteger isz = (t == MTLIndexTypeUInt16 ? 2 : 4);
+    NSUInteger min_len = n * isz;
+    if ((mtl_gpu_to_buf(gpu, len, &buf, &off) || mtl_gpu_to_buf(gpu, min_len, &buf, &off) || mtl_addr(gpu, len, &buf, &off) || mtl_addr(gpu, min_len, &buf, &off)) && buf) {
         id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)buf;
         if ((off % isz) == 0 && off + min_len <= mbuf.length) {
-            if ([self respondsToSelector:@selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:)]) {
-                [(id<MTLRenderCommandEncoder>)self drawIndexedPrimitives:primitiveType indexCount:indexCount indexType:indexType indexBuffer:mbuf indexBufferOffset:off instanceCount:instanceCount baseVertex:baseVertex baseInstance:baseInstance];
-            }
+            [(id<MTLRenderCommandEncoder>)enc drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:mbuf indexBufferOffset:off instanceCount:i baseVertex:bv baseInstance:bi];
         }
     }
 }
-- (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(uint64_t)indexBuffer indexBufferLength:(NSUInteger)indexBufferLength indirectBuffer:(uint64_t)indirectBuffer {
-    if (!indexBuffer || !indexBufferLength || !indirectBuffer) return;
-    [DmCompatArgumentTable ensureArgsForEncoder:self];
+
+void dm_compat_r_draw_idx_ind(id enc, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) {
+    if (!enc || !gpu || !len || !ind) return;
+    [DmCompatArgumentTable ensureArgsForEncoder:enc];
     void *ibuf = NULL, *ind_buf = NULL;
     uint64_t ioff = 0, ind_off = 0;
-    NSUInteger isz = (indexType == MTLIndexTypeUInt16 ? 2 : 4);
-    if ((mtl_gpu_to_buf(indexBuffer, indexBufferLength, &ibuf, &ioff) || mtl_gpu_to_buf(indexBuffer, 1, &ibuf, &ioff) || mtl_addr(indexBuffer, indexBufferLength, &ibuf, &ioff) || mtl_addr(indexBuffer, 1, &ibuf, &ioff)) && ibuf &&
-        (mtl_gpu_to_buf(indirectBuffer, 20, &ind_buf, &ind_off) || mtl_addr(indirectBuffer, 20, &ind_buf, &ind_off)) && ind_buf) {
+    NSUInteger isz = (t == MTLIndexTypeUInt16 ? 2 : 4);
+    if ((mtl_gpu_to_buf(gpu, len, &ibuf, &ioff) || mtl_gpu_to_buf(gpu, 1, &ibuf, &ioff) || mtl_addr(gpu, len, &ibuf, &ioff) || mtl_addr(gpu, 1, &ibuf, &ioff)) && ibuf &&
+        (mtl_gpu_to_buf(ind, 20, &ind_buf, &ind_off) || mtl_addr(ind, 20, &ind_buf, &ind_off)) && ind_buf) {
         id<MTLBuffer> mibuf = (__bridge id<MTLBuffer>)ibuf;
         id<MTLBuffer> mind_buf = (__bridge id<MTLBuffer>)ind_buf;
         if ((ioff % isz) == 0 && (ind_off & 3) == 0 && ind_off + 20 <= mind_buf.length) {
-            if ([self respondsToSelector:@selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:)]) {
-                [(id<MTLRenderCommandEncoder>)self drawIndexedPrimitives:primitiveType indexType:indexType indexBuffer:mibuf indexBufferOffset:ioff indirectBuffer:mind_buf indirectBufferOffset:ind_off];
-            }
+            [(id<MTLRenderCommandEncoder>)enc drawIndexedPrimitives:p indexType:t indexBuffer:mibuf indexBufferOffset:ioff indirectBuffer:mind_buf indirectBufferOffset:ind_off];
         }
     }
 }
-- (void)drawMeshThreadgroupsWithIndirectBuffer:(uint64_t)indirectBuffer threadsPerObjectThreadgroup:(MTLSize)threadsPerObject threadsPerMeshThreadgroup:(MTLSize)threadsPerMesh {
-    if (!indirectBuffer) return;
+
+void dm_compat_r_mesh_ind(id enc, uint64_t ind, MTLSize to, MTLSize tm) {
+    if (!enc || !ind) return;
+    [DmCompatArgumentTable ensureArgsForEncoder:enc];
     void *ind_buf = NULL;
     uint64_t ind_off = 0;
-    if ((mtl_gpu_to_buf(indirectBuffer, 16, &ind_buf, &ind_off) || mtl_addr(indirectBuffer, 16, &ind_buf, &ind_off)) && ind_buf) {
+    if ((mtl_gpu_to_buf(ind, 16, &ind_buf, &ind_off) || mtl_addr(ind, 16, &ind_buf, &ind_off)) && ind_buf) {
         id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)ind_buf;
         if (ind_off + 16 <= mbuf.length && (ind_off & 3) == 0) {
-            if ([self respondsToSelector:@selector(drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:)]) {
-                [(id<MTLRenderCommandEncoder>)self drawMeshThreadgroupsWithIndirectBuffer:mbuf indirectBufferOffset:ind_off threadsPerObjectThreadgroup:threadsPerObject threadsPerMeshThreadgroup:threadsPerMesh];
-            }
+            [(id<MTLRenderCommandEncoder>)enc drawMeshThreadgroupsWithIndirectBuffer:mbuf indirectBufferOffset:ind_off threadsPerObjectThreadgroup:to threadsPerMeshThreadgroup:tm];
         }
     }
 }
-- (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const void *)viewMappings {
-    (void)count; (void)viewMappings;
-}
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity intoHeap:(id)heap atIndex:(NSUInteger)index {
-    (void)granularity; (void)heap; (void)index;
-}
-- (void)writeTimestampWithGranularity:(NSUInteger)granularity afterStage:(MTLRenderStages)stage intoHeap:(id)heap atIndex:(NSUInteger)index {
-    (void)granularity; (void)stage; (void)heap; (void)index;
-}
-@end
 
-@interface MTL4DummySafetyTarget : NSObject
-+ (instancetype)sharedTarget;
-@end
-
-@implementation MTL4DummySafetyTarget
-+ (instancetype)sharedTarget {
-    static MTL4DummySafetyTarget *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [MTL4DummySafetyTarget new]; });
-    return s;
-}
-
-static id dummy_safety_method(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return nil;
-}
-
-+ (BOOL)resolveInstanceMethod:(SEL)sel {
-    class_addMethod([self class], sel, (IMP)dummy_safety_method, "@@:");
-    return YES;
-}
-@end
-
-static id (*orig_forwardingTargetForSelector)(id self, SEL _cmd, SEL sel);
-static id safe_forwardingTargetForSelector(id self, SEL _cmd, SEL sel) {
-    if (orig_forwardingTargetForSelector) {
-        id target = orig_forwardingTargetForSelector(self, _cmd, sel);
-        if (target) return target;
-    }
-    const char *name = object_getClassName(self);
-    if (name && (strncmp(name, "AGX", 3) == 0 || strncmp(name, "_MTL", 4) == 0 || strncmp(name, "IOGPU", 5) == 0)) {
-        fprintf(stderr, "[mtl4_compat] Handled unrecognized selector -[%s %s] safely\n", name, sel_getName(sel));
-        NSLog(@"[mtl4_compat] Handled unrecognized selector -[%s %s] safely", name, sel_getName(sel));
-        return [MTL4DummySafetyTarget sharedTarget];
-    }
-    return nil;
-}
-
-static void (*orig_addResidencySet)(id self, SEL _cmd, id set);
-static void safe_addResidencySet(id self, SEL _cmd, id set) {
-    if (!set) return;
-    if (orig_addResidencySet) {
-        orig_addResidencySet(self, _cmd, set);
-    }
-}
-
-static void (*orig_endEncoding)(id self, SEL _cmd);
-static void safe_endEncoding(id self, SEL _cmd) {
-    [DmCompatArgumentTable notifyEncoderEnded:self];
-    if (orig_endEncoding) {
-        orig_endEncoding(self, _cmd);
-    }
-}
-
-__attribute__((constructor))
-static void hook_metal_compat(void) {
-    Class cls = NSClassFromString(@"_MTLCommandQueue");
-    if (cls) {
-        Method m = class_getInstanceMethod(cls, @selector(addResidencySet:));
-        if (m) {
-            orig_addResidencySet = (void (*)(id, SEL, id))method_getImplementation(m);
-            method_setImplementation(m, (IMP)safe_addResidencySet);
+void dm_compat_c_dispatch_ind(id enc, uint64_t ind, MTLSize t) {
+    if (!enc || !ind) return;
+    [DmCompatArgumentTable ensureArgsForEncoder:enc];
+    void *ind_buf = NULL;
+    uint64_t ind_off = 0;
+    if ((mtl_gpu_to_buf(ind, 12, &ind_buf, &ind_off) || mtl_addr(ind, 12, &ind_buf, &ind_off)) && ind_buf) {
+        id<MTLBuffer> mbuf = (__bridge id<MTLBuffer>)ind_buf;
+        if (ind_off + 12 <= mbuf.length && (ind_off & 3) == 0) {
+            [(id<MTLComputeCommandEncoder>)enc dispatchThreadgroupsWithIndirectBuffer:mbuf indirectBufferOffset:ind_off threadsPerThreadgroup:t];
         }
-    }
-    Class encCls = NSClassFromString(@"_MTLCommandEncoder");
-    if (encCls) {
-        Method em = class_getInstanceMethod(encCls, @selector(endEncoding));
-        if (em) {
-            orig_endEncoding = (void (*)(id, SEL))method_getImplementation(em);
-            method_setImplementation(em, (IMP)safe_endEncoding);
-        }
-    }
-    Method fm = class_getInstanceMethod([NSObject class], @selector(forwardingTargetForSelector:));
-    if (fm) {
-        orig_forwardingTargetForSelector = (id (*)(id, SEL, SEL))method_getImplementation(fm);
-        method_setImplementation(fm, (IMP)safe_forwardingTargetForSelector);
     }
 }

@@ -4,6 +4,7 @@
 // finishes and stamps, nothing is left to write. A base that fails (pre_fail_load): the stamp is written and prebuild_failed.tsv names it; a later start of this system build
 // with that stamp does nothing, and without the stamp it leaves the pair to the draws without compiling it; a list written on another system build makes it try the pair again
 #include "../nvn/nvn_mtl.m"
+#if DM_HAVE_MTL4_SDK
 uint64_t g_t0_ns;
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
 void *front_metal_layer(void) { return NULL; }
@@ -173,3 +174,6 @@ int main(void) { @autoreleasepool {
     printf("t_pso_stall: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }}
+#else
+int main(void) { printf("t_pso_stall: skipped (no Metal 4 SDK)\n"); return 0; }
+#endif

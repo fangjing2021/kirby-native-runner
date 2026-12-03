@@ -34,12 +34,12 @@ int main(void) { @autoreleasepool {
     d.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> target = [g_dev newTextureWithDescriptor:d]; res_add(target);
     mtl_sub_begin();
-    MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
+    MTLRenderPassDescriptor *pass = dm_rp_new();
     pass.colorAttachments[0].texture = target;
     pass.colorAttachments[0].loadAction = MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(1, 0, 0, 1);
-    id encoder = [g_cb renderCommandEncoderWithDescriptor:pass];
+    id encoder = [g_cb renderCommandEncoderWithDescriptor:(id)pass];
     size_t peak = 0;
     for (int i = 0; i < 64; i++) {
         id<MTLTexture> t = [g_dev newTextureWithDescriptor:d];

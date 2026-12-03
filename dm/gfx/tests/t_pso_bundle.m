@@ -7,6 +7,7 @@
 // built), and a shader with function constants or not in the map is built as before.
 // Without metal-tt (no Metal toolchain) it says so and passes
 #include "../nvn/nvn_mtl.m"
+#if DM_HAVE_MTL4_SDK
 uint64_t g_t0_ns;
 int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
 void *front_metal_layer(void) { return NULL; }
@@ -210,3 +211,6 @@ int main(void) { @autoreleasepool {
     printf("t_pso_bundle: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }
+#else
+int main(void) { printf("t_pso_bundle: skipped (no Metal 4 SDK)\n"); return 0; }
+#endif

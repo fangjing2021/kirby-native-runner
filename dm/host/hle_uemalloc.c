@@ -26,6 +26,7 @@
 #include <malloc/malloc.h>
 #include <mach/mach.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 
 // Slot layouts: which slots the host fills and which do nothing (up to 6; 0 ends the list); the others keep the guest's own functions
 enum { UE5, UE4_27, UE5_6, UE3 };

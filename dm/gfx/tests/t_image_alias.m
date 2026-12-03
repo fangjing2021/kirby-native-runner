@@ -34,6 +34,7 @@ static void is_zero(id<MTLTexture> t) {
     CHECK(zero, "fresh family is zero, including beyond its first-used small descriptor");
 }
 static void indirect_pixels(id<MTLTexture> t, uint32_t seed) {
+#if DM_HAVE_MTL4_SDK
     NSError *error=nil;
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "struct Args { texture2d<float,access::read> tex [[id(0)]]; };\n"
@@ -56,8 +57,12 @@ static void indirect_pixels(id<MTLTexture> t, uint32_t seed) {
     for (NSUInteger i=0;i<out.length/4;i++) valid &= p[i]==(seed^(uint32_t)i);
     CHECK(valid,"indirect access reads every literal pixel");
     res_remove(args); res_remove(out); mtl_sub_begin();
+#else
+    (void)t; (void)seed;
+#endif
 }
 static void atomic_pixel(id<MTLTexture> t, uint32_t seed) {
+#if DM_HAVE_MTL4_SDK
     NSError *error=nil;
     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void bump(texture2d<uint,access::read_write> image [[texture(0)]]) { image.atomic_fetch_add(uint2(0,0),5u); }\n" options:nil error:&error];
@@ -71,6 +76,9 @@ static void atomic_pixel(id<MTLTexture> t, uint32_t seed) {
     id<MTLBuffer> out=read_image(t); uint32_t *p=out.contents; int valid=p[0]==seed+5;
     for (NSUInteger i=1;i<out.length/4;i++) valid &= p[i]==(seed^(uint32_t)i);
     CHECK(valid,"native atomic modifies the heap-backed integer image and preserves every other pixel");
+#else
+    (void)t; (void)seed;
+#endif
 }
 // A 32-bit colour texture a shader runs image atomics on (Ocarina of Time's d17eefaff4f0bc23 ORs into RGBA8): R32 storage, the same bytes, with its own format as a view for everything else
 static void atomic_colour(pool_t *pool) {

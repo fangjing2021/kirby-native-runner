@@ -26,15 +26,15 @@ static id<MTLRenderPipelineState> pipeline(NSString *fn) {   // v: the first wor
     if (!ps) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); abort(); }
     return ps;
 }
-static id<MTL4RenderCommandEncoder> encoder_prepared(id<MTLRenderPipelineState> ps) {   // after the caller's vbuf_prepare
+static id encoder_prepared(id<MTLRenderPipelineState> ps) {   // after the caller's vbuf_prepare
     ubd_land_compute();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    MTL4RenderPassDescriptor *d = [MTL4RenderPassDescriptor new];
+    MTLRenderPassDescriptor *d = dm_rp_new();
     d.renderTargetWidth = d.renderTargetHeight = d.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> en = enc_r_begin(d); enc_r_pso(en, ps); return en;
+    id en = enc_r_begin(d); enc_r_pso(en, ps); return en;
 }
-static id<MTL4RenderCommandEncoder> encoder(id<MTLRenderPipelineState> ps) { vbuf_prepare(NULL, NULL, NULL); return encoder_prepared(ps); }
-static void capture(id<MTL4RenderCommandEncoder> en, id<MTLBuffer> out, unsigned row) {
+static id encoder(id<MTLRenderPipelineState> ps) { vbuf_prepare(NULL, NULL, NULL); return encoder_prepared(ps); }
+static void capture(id en, id<MTLBuffer> out, unsigned row) {
     enc_r_vbuf(en, TF_SLOT, out.gpuAddress + row * 16); enc_r_draw(en, MTLPrimitiveTypePoint, 0, 1);
 }
 static void finish(void) {
@@ -63,7 +63,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin(); mtl_exec((const uint8_t *)bindings);
     EXPECT("compact vertex replay restores first full range",1,S.vbuf[0].address==(uint64_t)mem&&S.vbuf[0].size==4);
     EXPECT("compact vertex replay restores high stream range",1,S.vbuf[15].address==(uint64_t)(mem+2)&&S.vbuf[15].size==4);
-    id<MTL4RenderCommandEncoder> en = encoder(ps);
+    id en = encoder(ps);
     bind_vbufs(en, NULL); capture(en, out, 0);
     uint64_t resolves = g_vbuf_resolve, sets = g_vbuf_set;
     for (int i = 0; i < 1000; i++) bind_vbufs(en, NULL);

@@ -116,20 +116,21 @@ static id<MTLLibrary> host_lib(const char *name, NSError **e) { return host_msl_
 static NSMutableArray *g_l3_gpu_leaks;
 static int g_nvn_deswz_gpu;
 static id<MTLCommandQueue> g_q;
-static id<MTL4CommandQueue> g_q4;
+static id g_q4;
+static int g_mtl3;   // 0 = Native Metal 4, 1 = Metal 3 compatibility
 static int g_classic_ok, g_classic;   // mtl_device_classic was asked / the device has no Metal 4 and only the classic part started (mtl_init)
 static dispatch_queue_t g_feedback_q;
 static _Atomic uint32_t g_present_qos;
 #define ALLOC_MAX 8
-static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main submission: at start pick one the GPU has finished with, create a new one if there is none (wait only at the cap)
-static id<MTL4CommandAllocator> g_up_alloc4[3];
-static id<MTL4CommandAllocator> g_present_alloc4[3];
-static id<MTL4CommandBuffer> g_present_cb[3];
-static id<MTL4ArgumentTable> g_vt, g_ft, g_ct, g_up_ct, g_ot;   // g_ot: the object stage of a task / mesh draw (mesh_tasks_draw)
+static id g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main submission: at start pick one the GPU has finished with, create a new one if there is none (wait only at the cap)
+static id g_up_alloc4[3];
+static id g_present_alloc4[3];
+static id g_present_cb[3];
+static id g_vt, g_ft, g_ct, g_up_ct, g_ot;   // g_ot: the object stage of a task / mesh draw (mesh_tasks_draw)
 static int g_vbuf_cache = 1;   // DM_NVN_VBUF_CACHE=0 restores the uncached path for A/B measurements
 static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
 static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
-static id<MTL4ArgumentTable> g_present_args;
+static id g_present_args;
 static id<MTLBuffer> g_present_uv[3];
 static uint64_t g_present_alloc_fence[3];
 // Under g_pq_mu: per present allocator, the newest ticket its commit feedback reported done on the GPU. present_now resets an allocator only once this reaches the ticket that
@@ -150,7 +151,7 @@ int g_dm_present_link;   // Present pacing mode (runtime value of DM_PRESENT_LIN
 static int g_present_latency;   // DM_PRESENT_LATENCY: the display link's frame latency in a window and in fullscreen alike (0 = not set: link_latency picks it)
 static uint64_t g_pq_done;
 static uint64_t g_pq_read;
-static id<MTLResidencySet> g_res;
+static id g_res;
 static int g_res_dirty;
 static id<MTLSharedEvent> g_ev;
 static _Atomic uint64_t g_fence;                // Highest committed fence value (incremented exclusively by the submit thread)
@@ -166,7 +167,7 @@ static uint64_t g_md_masked_calls, g_md_masked, g_md_counted_calls, g_md_counted
 static uint64_t g_cm_in[4], g_cm_out, g_cm_inn[4]; static int g_cm_kind = -1;   // DM_NVN_ALLOCPROF=2: command memory added inside render [0] / compute [1] encoders, and between encoders
 static void cm_enc_mark(int kind) {   // kind 0 / 1: an encoder begins; -1: it ends
     if (g_allocprof != 2 || !g_alloc4[g_alloc_cur]) return;
-    static __unsafe_unretained id last; static uint64_t lz; id a = g_alloc4[g_alloc_cur]; uint64_t z = ((id<MTL4CommandAllocator>)a).allocatedSize;
+    static __unsafe_unretained id last; static uint64_t lz; id a = g_alloc4[g_alloc_cur]; uint64_t z = dm_alloc_size(a);
     if (a == last && z >= lz) { if (g_cm_kind >= 0) g_cm_in[g_cm_kind] += z - lz; else g_cm_out += z - lz; }   // kinds 2 / 3: a render / compute encoder being made
     last = a; lz = z; g_cm_kind = kind; if (kind >= 0) g_cm_inn[kind]++;
 }
@@ -222,16 +223,35 @@ static void gpu_lost_release(void) {
     static os_unfair_lock lk = OS_UNFAIR_LOCK_INIT;   // never lower it
     os_unfair_lock_lock(&lk); uint64_t f = atomic_load(&g_done); if (g_ev && g_ev.signaledValue < f) g_ev.signaledValue = f; os_unfair_lock_unlock(&lk);
 }
+static inline NSString *mtl4_queue_err_domain(void) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) return MTL4CommandQueueErrorDomain;
+#endif
+    return @"MTL4CommandQueueErrorDomain";
+}
+static inline NSInteger mtl4_err_revoked(void) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) return MTL4CommandQueueErrorAccessRevoked;
+#endif
+    return 2;
+}
+static inline NSInteger mtl4_err_timeout(void) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) return MTL4CommandQueueErrorTimeout;
+#endif
+    return 1;
+}
 // Metal 4 reports a commit's error as MTL4CommandQueueErrorTimeout with no text, and the command buffer's own error underneath (NSUnderlyingErrorKey, NSMultipleUnderlyingErrorsKey):
 // every command buffer error in both #1326 logs has that shape. Only this domain counts: an innocent victim's IOGPU error underneath has code 5 too
 static int gpu_err_has(NSError *e, NSInteger code, int depth) {
     if (!e || depth > 3) return 0;
-    if (e.code == code && [e.domain isEqualToString:MTL4CommandQueueErrorDomain]) return 1;
+    if (e.code == code && [e.domain isEqualToString:mtl4_queue_err_domain()]) return 1;
+    if (g_mtl3 && code == mtl4_err_revoked() && [e.domain isEqualToString:MTLCommandBufferErrorDomain] && e.code == MTLCommandBufferErrorAccessRevoked) return 1;
     for (NSError *u in e.underlyingErrors) if (gpu_err_has(u, code, depth + 1)) return 1;
     return 0;
 }
 static void gpu_lost_check(NSError *e, const char *where) {
-    if (!e || atomic_load(&g_gpu_lost) || !gpu_err_has(e, MTL4CommandQueueErrorAccessRevoked, 0) || atomic_exchange(&g_gpu_lost, 1)) return;
+    if (!e || atomic_load(&g_gpu_lost) || !gpu_err_has(e, mtl4_err_revoked(), 0) || atomic_exchange(&g_gpu_lost, 1)) return;
     MLOG("[RED] GPU access revoked: the %s command buffer was ignored (fences back %llu of %llu); macOS runs none of this process's GPU work any more, so the game stops", where,
          (unsigned long long)atomic_load(&g_done), (unsigned long long)atomic_load(&g_fence));
     gpu_lost_release();
@@ -244,9 +264,9 @@ static int gpu_lost_test(void) {
     return at > 0 && ++n >= at;
 }
 static NSError *gpu_lost_test_error(void) {
-    NSError *revoked = [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorAccessRevoked userInfo:@{NSLocalizedDescriptionKey: @"DM_TEST_GPU_LOST: Ignored (for causing prior/excessive GPU errors)",
-                                                                                                                             NSUnderlyingErrorKey: [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:4 userInfo:nil]}];
-    return [NSError errorWithDomain:MTL4CommandQueueErrorDomain code:MTL4CommandQueueErrorTimeout userInfo:@{NSUnderlyingErrorKey: revoked, NSMultipleUnderlyingErrorsKey: @[revoked]}];
+    NSError *revoked = [NSError errorWithDomain:mtl4_queue_err_domain() code:mtl4_err_revoked() userInfo:@{NSLocalizedDescriptionKey: @"DM_TEST_GPU_LOST: Ignored (for causing prior/excessive GPU errors)",
+                                                                                                           NSUnderlyingErrorKey: [NSError errorWithDomain:@"IOGPUCommandQueueErrorDomain" code:4 userInfo:nil]}];
+    return [NSError errorWithDomain:mtl4_queue_err_domain() code:mtl4_err_timeout() userInfo:@{NSUnderlyingErrorKey: revoked, NSMultipleUnderlyingErrorsKey: @[revoked]}];
 }
 
 static pthread_mutex_t g_res_mu = PTHREAD_MUTEX_INITIALIZER;   // Dedicated lock for the residency set: res_add is called on paths that hold g_mu (arena_new), so it cannot share g_mu
@@ -296,8 +316,8 @@ static os_unfair_lock g_res_buf_lk = OS_UNFAIR_LOCK_INIT;
 static res_buf_ent *g_res_bufs;
 static size_t g_nres_bufs, g_res_bufs_cap;
 
-static void res_buf_add(id<MTLAllocation> r) {
-    if (![(id)r conformsToProtocol:@protocol(MTLBuffer)]) return;
+static void res_buf_add(id r) {
+    if (![r conformsToProtocol:@protocol(MTLBuffer)]) return;
     id<MTLBuffer> b = (id<MTLBuffer>)r;
     uint64_t lo = b.gpuAddress, len = b.length;
     if (!lo || !len) return;
@@ -321,8 +341,8 @@ static void res_buf_add(id<MTLAllocation> r) {
     os_unfair_lock_unlock(&g_res_buf_lk);
 }
 
-static void res_buf_remove(id<MTLAllocation> r) {
-    if (![(id)r conformsToProtocol:@protocol(MTLBuffer)]) return;
+static void res_buf_remove(id r) {
+    if (![r conformsToProtocol:@protocol(MTLBuffer)]) return;
     id<MTLBuffer> b = (id<MTLBuffer>)r;
     uint64_t lo = b.gpuAddress;
     void *ptr = (__bridge void *)b;
@@ -371,69 +391,111 @@ static int res_buf_find(uint64_t addr, uint64_t len, void **buf, uint64_t *off) 
 }
 
 static _Atomic unsigned g_image_heap_n, g_big_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN)
-static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n ? MTL4VisibilityOptionResourceAlias : 0); }
+static inline unsigned nvn_res_vis(void) { return DM_VIS_DEVICE | (g_image_heap_n || g_big_n ? DM_VIS_ALIAS : 0); }
+#if DM_HAVE_MTL4_SDK
+static inline MTL4VisibilityOptions resource_vis(void) API_AVAILABLE(ios(26.0), macos(26.0)) {
+    return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n ? MTL4VisibilityOptionResourceAlias : 0);
+}
+#endif
 // Residency churn by call site (the power line every 300 frames, mtl_res_stats): each commit with changes is a kernel call whose cost grows with what was added or removed
 enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site[RS_SITES];
 #define res_add(r) res_add_at((r), __LINE__)
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
+static inline void nvn_use_residency(id<MTLCommandBuffer> cb, id res) {
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (res && [cb respondsToSelector:@selector(useResidencySet:)]) [cb useResidencySet:(id<MTLResidencySet>)res];
+    }
+#else
+    (void)cb; (void)res;
+#endif
+}
+static inline void nvn_res_add_alloc(id res, id alloc) {
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (res && alloc) [(id<MTLResidencySet>)res addAllocation:(id<MTLAllocation>)alloc];
+    }
+#else
+    (void)res; (void)alloc;
+#endif
+}
+static inline void nvn_res_remove_alloc(id res, id alloc) {
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (res && alloc) [(id<MTLResidencySet>)res removeAllocation:(id<MTLAllocation>)alloc];
+    }
+#else
+    (void)res; (void)alloc;
+#endif
+}
+static inline void nvn_res_commit(id res) {
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (res) [(id<MTLResidencySet>)res commit];
+    }
+#else
+    (void)res;
+#endif
+}
 // 将纹理视图（parentTexture）与缓冲纹理（buffer）统一解包至真正拥有显存的根 MTLAllocation
-static id<MTLAllocation> res_root(id<MTLAllocation> allocation) {
+static id res_root(id allocation) {
     if (!allocation) return nil;
-    id<MTLAllocation> r = allocation;
-    if ([(id)r conformsToProtocol:@protocol(MTLTexture)]) {
+    id r = allocation;
+    if ([r conformsToProtocol:@protocol(MTLTexture)]) {
         id<MTLTexture> t = (id<MTLTexture>)r;
         while (t.parentTexture) t = t.parentTexture;
-        r = t.buffer ? (id<MTLAllocation>)t.buffer : (id<MTLAllocation>)t;
+        r = t.buffer ? (id)t.buffer : (id)t;
     }
-    if ([(id)r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) {
-        r = (id<MTLAllocation>)((id<MTLResource>)r).heap;
+    if ([r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) {
+        r = (id)((id<MTLResource>)r).heap;
     }
     return r;
 }
 
-static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepool {
+static void res_add_at(id allocation, int line) { @autoreleasepool {
     if (!allocation) return;
     // 1. 先对原始纹理/视图登记 gpuResourceID（s_rid_textures 为弱表，无泄漏风险；必须在锁外执行）
-    if ([(id)allocation conformsToProtocol:@protocol(MTLTexture)]) {
+    if ([allocation conformsToProtocol:@protocol(MTLTexture)]) {
         mtl_register_texture((id<MTLTexture>)allocation);
     }
     // 2. 仅将根分配对象（root texture / backing buffer / heap）加入 MTLResidencySet
-    id<MTLAllocation> r = res_root(allocation);
+    id r = res_root(allocation);
     if (!r) return;
-    if (r != allocation && [(id)r conformsToProtocol:@protocol(MTLTexture)]) {
+    if (r != allocation && [r conformsToProtocol:@protocol(MTLTexture)]) {
         mtl_register_texture((id<MTLTexture>)r);
     }
     pthread_mutex_lock(&g_res_mu);
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
     if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
-    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
-    [g_res addAllocation:(id<MTLAllocation>)r];
+    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += [(id<MTLResource>)r allocatedSize]; }
+    if (g_res) nvn_res_add_alloc(g_res, r);
     [g_res_objects addObject:r];
     res_buf_add(r);
     if (g_res) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        [g_res commit];
+        nvn_res_commit(g_res);
         g_rs_commits++;
         g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     }
     g_res_dirty = 0;
     pthread_mutex_unlock(&g_res_mu);
 } }
-static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
+static void res_remove(id r) { @autoreleasepool {
     if (!r) return;
     // 仅允许移除根分配对象：heap 放置纹理、视图、缓冲纹理的驻留归属其根对象
-    if ([(id)r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) return;
-    if ([(id)r conformsToProtocol:@protocol(MTLTexture)]) {
+    if ([r conformsToProtocol:@protocol(MTLResource)] && ((id<MTLResource>)r).heap) return;
+    if ([r conformsToProtocol:@protocol(MTLTexture)]) {
         id<MTLTexture> t = (id<MTLTexture>)r;
         if (t.parentTexture || t.buffer) return;
     }
     pthread_mutex_lock(&g_res_mu);
     if (![g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }
-    [g_res removeAllocation:(id<MTLAllocation>)r];
+    if (g_res) nvn_res_remove_alloc(g_res, r);
     res_buf_remove(r);
     [g_res_objects removeObject:r];
-    g_res_dirty = 1; g_rs_rm++;
+    if (g_res) g_res_dirty = 1;
+    g_rs_rm++;
     pthread_mutex_unlock(&g_res_mu);
 } }
 @interface NvImageHeap : NSObject { @public id<MTLHeap> heap; } @end
@@ -566,7 +628,7 @@ static void res_check(id r, const char *what, int reg) {
     id<MTLResource> a = r; int hops = 0;
     if (is_tex) { id<MTLTexture> t = (id<MTLTexture>)a; while (t.parentTexture) { t = t.parentTexture; hops++; } a = t.buffer ? (id<MTLResource>)t.buffer : (id<MTLResource>)t; }
     if (a != r) { pthread_mutex_lock(&g_res_mu); res_use_note(a, what); pthread_mutex_unlock(&g_res_mu); }
-    id<MTLAllocation> root = res_root(r);
+    id root = res_root(r);
     pthread_mutex_lock(&g_res_mu); int ok = [g_res_objects containsObject:root]; pthread_mutex_unlock(&g_res_mu);
     if (!ok) { nbad++; id<MTLTexture> t = is_tex ? (id<MTLTexture>)r : nil;
         MLOG("[RED] missing residency #%d: %s slot %d %s %p (parent chain %d deep) allocated %lu B storage mode %lu%s", nbad, what, reg, is_tex ? "texture" : "buffer", (__bridge void *)a, hops, (unsigned long)a.allocatedSize, (unsigned long)a.storageMode,
@@ -574,18 +636,18 @@ static void res_check(id r, const char *what, int reg) {
 }
 static void res_commit(void) {
     pthread_mutex_lock(&g_res_mu);
-    if (g_res_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); [g_res commit]; g_res_dirty = 0; g_rs_commits++; g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
+    if (g_res_dirty) { uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); nvn_res_commit(g_res); g_res_dirty = 0; g_rs_commits++; g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0; }
     pthread_mutex_unlock(&g_res_mu);
 }
 // What the residency set holds: totals by kind and the largest objects. At the first GPU out-of-memory error (the error names none of them), and for DM_CTL "restop" (hle_hid.c). The set holds
 // the game's pools (shared buffers over guest memory), textures, heaps and staging alike
 static void res_top(const char *why) { @autoreleasepool {
-    enum { N = 24 }; id<MTLAllocation> top[N] = {nil}; uint64_t total = 0, n = 0, kind[4] = {0}, count[4] = {0};
+    enum { N = 24 }; id top[N] = {nil}; uint64_t total = 0, n = 0, kind[4] = {0}, count[4] = {0};
     pthread_mutex_lock(&g_res_mu);
-    for (id<MTLAllocation> o in g_res_objects.allObjects) { uint64_t z = o.allocatedSize; total += z; n++;
-        int k = [(id)o conformsToProtocol:@protocol(MTLTexture)] ? 0 : [(id)o conformsToProtocol:@protocol(MTLHeap)] ? 1 : ((id<MTLBuffer>)o).storageMode == MTLStorageModeShared ? 2 : 3;
+    for (id o in g_res_objects.allObjects) { uint64_t z = [(id<MTLResource>)o allocatedSize]; total += z; n++;
+        int k = [o conformsToProtocol:@protocol(MTLTexture)] ? 0 : [o conformsToProtocol:@protocol(MTLHeap)] ? 1 : ((id<MTLBuffer>)o).storageMode == MTLStorageModeShared ? 2 : 3;
         kind[k] += z; count[k]++;
-        for (int q = 0; q < N; q++) if (!top[q] || z > top[q].allocatedSize) { for (int j = N - 1; j > q; j--) top[j] = top[j - 1]; top[q] = o; break; } }
+        for (int q = 0; q < N; q++) if (!top[q] || z > [(id<MTLResource>)top[q] allocatedSize]) { for (int j = N - 1; j > q; j--) top[j] = top[j - 1]; top[q] = o; break; } }
     pthread_mutex_unlock(&g_res_mu);
     MLOG("%s: the residency set holds %llu objects, %llu MB (Metal's recommended working set %llu MB, GPU allocated %llu MB): textures %llu, %llu MB; heaps %llu, %llu MB; shared buffers %llu, %llu MB; private buffers %llu, %llu MB; the largest:", why,
          (unsigned long long)n, (unsigned long long)(total >> 20), (unsigned long long)(g_dev.recommendedMaxWorkingSetSize >> 20), (unsigned long long)(g_dev.currentAllocatedSize >> 20),
@@ -614,7 +676,13 @@ void mtl_res_stats(char *out, size_t n) {
     size_t o = snprintf(out, n, "commits %llu / %.1f ms, added %llu, %.0f MB (", (unsigned long long)g_rs_commits, g_rs_commit_ns / 1e6, (unsigned long long)tn, tb / 1048576.0);
     for (int i = 0; i < 4 && o < n; i++) { int best = -1; for (int k = 0; k < RS_SITES; k++) if (g_rs_site[k].n && (best < 0 || g_rs_site[k].bytes > g_rs_site[best].bytes)) best = k;
         if (best < 0) break; o += snprintf(out + o, n - o, "%sline %d: %llu, %.0f MB", i ? ", " : "", g_rs_site[best].line, (unsigned long long)g_rs_site[best].n, g_rs_site[best].bytes / 1048576.0); g_rs_site[best].n = 0; }
-    if (o < n) snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, g_res ? (unsigned long)g_res.allocationCount : 0ul, g_res ? g_res.allocatedSize / 1048576.0 : 0.0);
+    unsigned long res_cnt = 0; double res_mb = 0.0;
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (g_res) { res_cnt = (unsigned long)((id<MTLResidencySet>)g_res).allocationCount; res_mb = ((id<MTLResidencySet>)g_res).allocatedSize / 1048576.0; }
+    }
+#endif
+    if (o < n) snprintf(out + o, n - o, "), removed %llu, %lu allocations in the set (%.0f MB)", (unsigned long long)g_rs_rm, res_cnt, res_mb);
     memset(g_rs_site, 0, sizeof g_rs_site); g_rs_rm = g_rs_commits = g_rs_commit_ns = 0;
     pthread_mutex_unlock(&g_res_mu);
 }
@@ -774,25 +842,67 @@ void mtl_init(void) {
     // Vulkan layers draw on classic queues of their own and need only the device (mtl_device_classic): there the classic part starts and presents are dropped, which is all a
     // run-time shader capture needs (the NSP script's capture_shaders boots headless; GitHub issue #112: Balatro's capture aborted here)
     NSError *re = nil; const char *no4 = NULL;
+    int has_mtl4_api = 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        has_mtl4_api = [g_dev respondsToSelector:@selector(supportsFamily:)]
+                    && [g_dev supportsFamily:MTLGPUFamilyMetal4]
+                    && [g_dev respondsToSelector:@selector(newMTL4CommandQueueWithDescriptor:error:)];
+    }
+#endif
+    int has_mtl3 = [g_dev respondsToSelector:@selector(supportsFamily:)] && [g_dev supportsFamily:MTLGPUFamilyMetal3];
+    const char *e_mtl4 = getenv("DM_MTL4");
+    const char *e_backend = getenv("DM_METAL_BACKEND");
+    int forced = -1;
+    if (e_backend && (!strcmp(e_backend, "3") || !strcasecmp(e_backend, "mtl3") || !strcasecmp(e_backend, "metal3"))) forced = 0;
+    else if (e_backend && (!strcmp(e_backend, "4") || !strcasecmp(e_backend, "mtl4") || !strcasecmp(e_backend, "metal4"))) forced = 1;
+    if (e_mtl4 && *e_mtl4) forced = (!strcmp(e_mtl4, "0") || !strcasecmp(e_mtl4, "off") || !strcasecmp(e_mtl4, "false")) ? 0 : 1;
+    int want_mtl4 = (forced >= 0) ? forced : has_mtl4_api;
+
     if (getenv("DM_TEST_NO_METAL4")) no4 = "DM_TEST_NO_METAL4";   // test switch: as on a virtual Mac; not set in the product
-    else if (![g_dev supportsFamily:MTLGPUFamilyMetal4] && ![g_dev supportsFamily:MTLGPUFamilyMetal3]) no4 = "no Metal 3/4 GPU family";
+    else if (want_mtl4 && !has_mtl4_api) no4 = "requested Metal 4 unavailable on this OS/GPU";
+    else if (!want_mtl4 && !has_mtl3) no4 = "no Metal 3/4 GPU family";
     else {
-        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
-        rd.initialCapacity = 4096;
-        g_res = [g_dev newResidencySetWithDescriptor:rd error:&re];
-        if (!g_res) {
-            MLOG("[RED] residency set not supported: %s", re ? re.localizedDescription.UTF8String : "unknown");
-            re = nil;
+#if DM_HAVE_RESIDENCY_SDK
+        if (@available(iOS 18.0, macOS 15.0, *)) {
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new];
+            rd.initialCapacity = 4096;
+            g_res = [g_dev newResidencySetWithDescriptor:rd error:&re];
+            if (!g_res) {
+                MLOG("[RED] residency set not supported: %s", re ? re.localizedDescription.UTF8String : "unknown");
+                re = nil;
+            }
         }
+#endif
     }
     if (!no4) {
-        dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-        g_feedback_q = dispatch_queue_create("dm.nvn.mtl4-feedback", feedback_attr);
-        MTL4CommandQueueDescriptor *q4d = [MTL4CommandQueueDescriptor new]; q4d.feedbackQueue = g_feedback_q;
-        g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
-        if (!g_q4) no4 = "failed to create the MTL4CommandQueue";
+        if (want_mtl4 && has_mtl4_api) {
+#if DM_HAVE_MTL4_SDK
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                dispatch_queue_attr_t feedback_attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+                g_feedback_q = dispatch_queue_create("dm.nvn.mtl4-feedback", feedback_attr);
+                MTL4CommandQueueDescriptor *q4d = [MTL4CommandQueueDescriptor new]; q4d.feedbackQueue = g_feedback_q;
+                g_q4 = [g_dev newMTL4CommandQueueWithDescriptor:q4d error:&re];
+            }
+#endif
+            if (!g_q4) {
+                if (forced == 1 || !has_mtl3) no4 = "failed to create the MTL4CommandQueue";
+                else {
+                    MLOG("[RED] MTL4CommandQueue creation failed (%s): falling back to Metal 3 compatibility", re ? re.localizedDescription.UTF8String : "unknown");
+                    re = nil;
+                    g_mtl3 = 1;
+                    g_q4 = [g_dev newCommandQueue];
+                    if (!g_q4) no4 = "failed to create Metal 3 fallback MTLCommandQueue";
+                }
+            }
+        } else {
+            g_mtl3 = 1;
+            g_q4 = [g_dev newCommandQueue];
+            if (!g_q4) no4 = "failed to create Metal 3 MTLCommandQueue";
+        }
     }
     if (no4) {
+        dm_set_mtl3_mode(0);
         const char *why = re ? re.localizedDescription.UTF8String : "";
         if (!g_classic_ok) MDIE("the Metal device %s has no Metal 4 (%s%s%s), which the NVN layer needs; a virtual Mac's paravirtualized GPU has none", g_dev.name.UTF8String, no4, *why ? ": " : "", why);
         g_res = nil; g_q4 = nil; g_classic = 1;
@@ -801,43 +911,35 @@ void mtl_init(void) {
         MLOG("[RED] Metal device %s has no Metal 4 (%s%s%s): the classic part only, nothing is presented (enough for a run-time shader capture)", g_dev.name.UTF8String, no4, *why ? ": " : "", why);
         return;
     }
+    dm_set_mtl3_mode(g_mtl3);
     // BC textures are created and uploaded as BC, with no decompression path (dm/gfx/tex/README.md); without BC the first one aborts in Metal's descriptor validation mid-game
     // (GitHub issue #704: an iPhone 15, A16). The iOS front end refuses such a device before the launcher (main.m); this stops every other route at the device, with the reason
     if (!g_dev.supportsBCTextureCompression) MDIE("the Metal device %s has no BC texture formats, which the games' textures use and the host does not decompress: an iPhone needs an A17 Pro or later, an iPad an M1 or later", g_dev.name.UTF8String);
     if (g_res) {
-        [g_q addResidencySet:g_res];
-        [g_q4 addResidencySet:g_res];
+        dm_q_add_residency(g_q, g_res);
+        dm_q_add_residency(g_q4, g_res);
     }
     { void crash_set_wait_dump(void (*fn)(void)); void mtl_wait_state_dump(void); crash_set_wait_dump(mtl_wait_state_dump); }
     g_alloc_n = 3;
     for (int i = 0; i < 3; i++) {
-        MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
-        ad.label = [NSString stringWithFormat:@"nvn-mtl allocator %d", i];
         NSError *ae = nil;
-        g_alloc4[i] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae];
-        if (!g_alloc4[i]) MDIE("failed to create MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
-        g_up_alloc4[i] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae];
-        if (!g_up_alloc4[i]) MDIE("failed to create upload MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
-        MTL4CommandAllocatorDescriptor *pad = [MTL4CommandAllocatorDescriptor new];
-        pad.label = [NSString stringWithFormat:@"nvn-mtl present allocator %d", i];
-        g_present_alloc4[i] = [g_dev newCommandAllocatorWithDescriptor:pad error:&ae];
-        if (!g_present_alloc4[i]) MDIE("failed to create present MTL4CommandAllocator[%d]: %s", i, ae.localizedDescription.UTF8String);
-        g_present_cb[i] = [g_dev newCommandBuffer];
-        if (g_res && [g_present_cb[i] respondsToSelector:@selector(useResidencySet:)]) [(id<MTLCommandBuffer>)g_present_cb[i] useResidencySet:g_res];
-        if (!g_present_cb[i]) MDIE("failed to create present MTL4CommandBuffer[%d]", i);
+        g_alloc4[i] = dm_alloc_new(g_dev, [NSString stringWithFormat:@"nvn-mtl allocator %d", i], &ae);
+        if (!g_alloc4[i]) MDIE("failed to create command allocator[%d]: %s", i, ae.localizedDescription.UTF8String);
+        g_up_alloc4[i] = dm_alloc_new(g_dev, [NSString stringWithFormat:@"nvn-mtl upload allocator %d", i], &ae);
+        if (!g_up_alloc4[i]) MDIE("failed to create upload command allocator[%d]: %s", i, ae.localizedDescription.UTF8String);
+        g_present_alloc4[i] = dm_alloc_new(g_dev, [NSString stringWithFormat:@"nvn-mtl present allocator %d", i], &ae);
+        if (!g_present_alloc4[i]) MDIE("failed to create present command allocator[%d]: %s", i, ae.localizedDescription.UTF8String);
+        g_present_cb[i] = dm_cb_new(g_dev, g_q4, g_res);
+        if (!g_present_cb[i]) MDIE("failed to create present command buffer[%d]", i);
     }
-    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-    atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 1;
     NSError *ate = nil;
-    g_vt = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_vt) MDIE("failed to create the vertex argument table: %s", ate.localizedDescription.UTF8String);
+    g_vt = rec_table(dm_arg_table_new(g_dev, 31, 1, 0, &ate)); if (!g_vt) MDIE("failed to create the vertex argument table: %s", ate.localizedDescription.UTF8String);
     g_vt_valid = 0;
-    g_ft = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
-    g_ct = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
-    g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
-    g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
-    MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
-    pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
-    g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
+    g_ft = rec_table(dm_arg_table_new(g_dev, 31, 1, 0, &ate)); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
+    g_ct = rec_table(dm_arg_table_new(g_dev, 31, 1, 0, &ate)); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
+    g_ot = rec_table(dm_arg_table_new(g_dev, 31, 1, 0, &ate)); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
+    g_up_ct = dm_arg_table_new(g_dev, 31, 1, 0, &ate); if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
+    g_present_args = dm_arg_table_new(g_dev, 1, 1, 1, &ate);
     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
     for (int i = 0; i < 3; i++) {
         g_present_uv[i] = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
@@ -849,7 +951,7 @@ void mtl_init(void) {
     g_nvn_deswz_gpu = nvn_deswz_gpu_init(g_dev) == 0;
     dm_res_report_register(mtl_res_counts);
     if (!g_nvn_deswz_gpu) MLOG("[RED] GPU deswizzle init failed; swizzled textures fall back to the CPU");
-    MLOG("Metal device %s", g_dev.name.UTF8String);
+    MLOG("Metal device %s (backend: %s)", g_dev.name.UTF8String, g_mtl3 ? (forced == 0 ? "Metal 3 compatibility (forced via DM_MTL4/DM_METAL_BACKEND)" : "Metal 3 compatibility") : "Native Metal 4");
     udc_selftest();
     dummy_prewarm();
 }
@@ -1468,11 +1570,77 @@ static zskip_zero g_zskip_cand[8]; static uint8_t g_zskip_cand_ok[8];
 static void zskip_clear(void);
 static int tbdr_on(void);
 static id g_cb;
-static id<MTL4ComputeCommandEncoder> g_blit;
+static id g_blit;
 // Buffer operations may use distinct Metal GPU addresses for one allocation
 // (overlapping pools or sparse mappings). Their encoder barriers need alias cache visibility.
 static int g_blit_alias;
-static inline MTL4VisibilityOptions blit_vis(void) { return resource_vis() | (g_blit_alias ? MTL4VisibilityOptionResourceAlias : 0); }
+static inline unsigned nvn_blit_vis(void) { return nvn_res_vis() | (g_blit_alias ? DM_VIS_ALIAS : 0); }
+static inline void cb_begin(id cb, id alloc) {
+    if (rec_is_cb(cb)) [cb beginCommandBufferWithAllocator:alloc];
+    else dm_cb_begin(cb, alloc);
+}
+static inline void cb_end(id cb) {
+    if (rec_is_cb(cb)) [cb endCommandBuffer];
+    else dm_cb_end(cb);
+}
+static inline id cb_render_encoder(id cb, id rp) {
+    id e = rec_is_cb(cb) ? [cb renderCommandEncoderWithDescriptor:rp] : dm_cb_render_encoder(cb, rp);
+    if (!rec_is_enc(e)) mtl_compat_tag_encoder(e, cb);
+    return e;
+}
+static inline id cb_compute_encoder(id cb) {
+    id e = [(id<MTLCommandBuffer>)cb computeCommandEncoder];
+    if (!rec_is_enc(e)) mtl_compat_tag_encoder(e, cb);
+    return e;
+}
+static inline id cb_blit_encoder(id cb) {
+    id e = (rec_is_cb(cb) || g_mtl3) ? [(id<MTLCommandBuffer>)cb blitCommandEncoder] : [(id<MTLCommandBuffer>)cb computeCommandEncoder];
+    if (!rec_is_enc(e)) mtl_compat_tag_encoder(e, cb);
+    return e;
+}
+static inline void enc_bar_queue(id cb, id e, unsigned afterS, unsigned beforeS, unsigned vis) {
+    if (!e) return;
+    if (rec_is_enc(e)) [e dmBarrierAfterQueueStages:afterS beforeStages:beforeS visibilityOptions:vis];
+    else if (g_mtl3) dm_compat_bar_queue(cb, e);
+    else dm_mtl4_bar_queue(e, afterS, beforeS, vis);
+}
+static inline void enc_bar_after(id cb, id e, unsigned afterS, unsigned beforeQS, unsigned vis) {
+    if (!e) return;
+    if (rec_is_enc(e)) [e dmBarrierAfterStages:afterS beforeQueueStages:beforeQS visibilityOptions:vis];
+    else if (g_mtl3) dm_compat_bar_after(cb, e);
+    else dm_mtl4_bar_after(e, afterS, beforeQS, vis);
+}
+static inline void enc_bar_encoder(id e, unsigned afterS, unsigned beforeS, unsigned vis) {
+    if (!e) return;
+    if (rec_is_enc(e)) [e dmBarrierAfterEncoderStages:afterS beforeEncoderStages:beforeS visibilityOptions:vis];
+    else if (g_mtl3) dm_compat_bar_encoder(e, afterS, beforeS);
+    else dm_mtl4_bar_encoder(e, afterS, beforeS, vis);
+}
+static inline void enc_tbl_set_addr(id t, uint64_t gpu, NSUInteger i) {
+    if (!t) return;
+    if (rec_on() && [t isKindOfClass:[DmRecTable class]]) rec_table_op(RO_T_ADDR, t, gpu, i);
+    else dm_tbl_set_addr_real(t, gpu, i);
+}
+static inline void enc_tbl_set_tex(id t, uint64_t rid, NSUInteger i) {
+    if (!t) return;
+    if (rec_on() && [t isKindOfClass:[DmRecTable class]]) rec_table_op(RO_T_TEX, t, rid, i);
+    else dm_tbl_set_tex_real(t, rid, i);
+}
+static inline void enc_tbl_set_samp(id t, uint64_t rid, NSUInteger i) {
+    if (!t) return;
+    if (rec_on() && [t isKindOfClass:[DmRecTable class]]) rec_table_op(RO_T_SAMP, t, rid, i);
+    else dm_tbl_set_samp_real(t, rid, i);
+}
+static inline void enc_r_set_table(id e, id t, MTLRenderStages s) {
+    if (!e) return;
+    if (rec_is_enc(e)) [e setArgumentTable:t atStages:s];
+    else dm_r_set_table_real(e, t, s);
+}
+static inline void enc_c_set_table(id e, id t) {
+    if (!e) return;
+    if (rec_is_enc(e)) [e setArgumentTable:t];
+    else dm_c_set_table_real(e, t);
+}
 static NSMutableArray<dispatch_block_t> *g_commit_blocks;
 // The uniform shadows taken once a shader with stores through loaded pointers has run (g_gml_on), each with the fence of the submission that took it: every shadow made or checked
 // again after a GPU write was noted (ubp_get). A write log that shows a pool the prediction left out checks the shadows of its own submission and of the later ones encoded before
@@ -1503,9 +1671,7 @@ static void up_wait_zero(_Atomic int *v, int site);
 static id<MTLCommandBuffer> q_cb(void) {
     if (on_sub_thread()) { up_flush(); rec_drain(); up_wait_zero(&g_up_pending, WS_OLDQ); }
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
-    if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
-        [cb useResidencySet:g_res];
-    }
+    nvn_use_residency(cb, g_res);
     return cb;
 }
 static post_op *g_post; static int g_npost, g_postcap;
@@ -1549,20 +1715,21 @@ void mtl_sub_begin(void) {
     // pick an allocator the GPU has finished with; if all are in use create a new one; only at the cap wait for the oldest one. How far ahead it runs is bounded by the wait where the game acquires the swapchain texture, same as the old interface.
     int alloc_i = -1; uint64_t done = g_done;
     for (int i = 0; i < g_alloc_n; i++) if (g_alloc_fence[i] <= done) { alloc_i = i; break; }
-    if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { NSError *ae = nil; MTL4CommandAllocatorDescriptor *ad = [MTL4CommandAllocatorDescriptor new];
-        g_alloc4[g_alloc_n] = [g_dev newCommandAllocatorWithDescriptor:ad error:&ae]; if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new MTL4CommandAllocator: %s", ae.localizedDescription.UTF8String);
+    if (alloc_i < 0 && g_alloc_n < ALLOC_MAX) { NSError *ae = nil;
+        g_alloc4[g_alloc_n] = dm_alloc_new(g_dev, [NSString stringWithFormat:@"nvn-mtl allocator %d", g_alloc_n], &ae); if (!g_alloc4[g_alloc_n]) MDIE("failed to create a new command allocator: %s", ae.localizedDescription.UTF8String);
         alloc_i = g_alloc_n++; g_alloc_grown++; }
     if (alloc_i < 0) { alloc_i = 0; for (int i = 1; i < g_alloc_n; i++) if (g_alloc_fence[i] < g_alloc_fence[alloc_i]) alloc_i = i; g_alloc_waits++; mtl_wait_at(g_alloc_fence[alloc_i], UINT64_MAX, WS_ALLOC); }
     if (allocprof_level() == 2) {   // the GPU is done with this allocator (picked free, or waited for): what it holds is the last submission encoded with it
-        if (g_alloc4[alloc_i].allocatedSize) { uint64_t z = g_alloc4[alloc_i].allocatedSize; g_cm_sub_n++; g_cm_sub_sum += z; if (z > g_cm_sub_max) g_cm_sub_max = z;
+        uint64_t z = dm_alloc_size(g_alloc4[alloc_i]);
+        if (z) { g_cm_sub_n++; g_cm_sub_sum += z; if (z > g_cm_sub_max) g_cm_sub_max = z;
             int hb = 0; while (hb < 6 && z >= (4ull << 20) << hb) hb++; g_cm_hist[hb]++; }
-        { uint64_t ne = g_cm_enc - g_cm_enc0, nd = g_cm_mdraws - g_cm_mdraws0, zz = g_alloc4[g_alloc_cur].allocatedSize;   // the submission just ended was encoded with g_alloc_cur
+        { uint64_t ne = g_cm_enc - g_cm_enc0, nd = g_cm_mdraws - g_cm_mdraws0, zz = dm_alloc_size(g_alloc4[g_alloc_cur]);   // the submission just ended was encoded with g_alloc_cur
           if (zz > g_cm_big_z) { g_cm_big_z = zz; g_cm_big_enc = ne; g_cm_big_draws = nd; } g_cm_enc0 = g_cm_enc; g_cm_mdraws0 = g_cm_mdraws; }
-        g_alloc4[alloc_i] = [g_dev newCommandAllocatorWithDescriptor:[MTL4CommandAllocatorDescriptor new] error:nil]; g_cm_last = 0;
+        g_alloc4[alloc_i] = dm_alloc_new(g_dev, @"nvn-mtl prof allocator", nil); g_cm_last = 0;
     }
     g_alloc_cur = alloc_i;
-    [g_alloc4[alloc_i] reset];
-    [g_cb beginCommandBufferWithAllocator:g_alloc4[alloc_i]];
+    dm_alloc_reset(g_alloc4[alloc_i]);
+    cb_begin(g_cb, g_alloc4[alloc_i]);
     ts_sub_begin();
     g_commit_blocks = [NSMutableArray array];
     // The overflow buffer created when the previous submission ran out of slots (see g_vis_n >= VIS_SLOTS): retire it. It used to be just cleared here and stayed in the residency set for good (from d2r-mobile 2eb575877)
@@ -1614,10 +1781,10 @@ static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static inline void m4_end(id e) {
     gp_end(e);
     static int end_alias = -1; if (end_alias < 0) end_alias = sw_mode("DM_NVN_END_ALIAS", 0);
-    MTL4VisibilityOptions vis = e == g_blit && g_blit_alias ? blit_vis() : end_alias && sw_on(end_alias) ? resource_vis() : MTL4VisibilityOptionDevice; if (e == g_blit) g_blit_alias = 0;
-    if ([e respondsToSelector:@selector(barrierAfterStages:beforeQueueStages:visibilityOptions:)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:vis];
-    [DmCompatArgumentTable notifyEncoderEnded:e];
-    [e endEncoding]; g_last_end_relaxed = 0; cm_enc_mark(-1);
+    unsigned vis = (e == g_blit && g_blit_alias) ? nvn_blit_vis() : (end_alias && sw_on(end_alias)) ? nvn_res_vis() : DM_VIS_DEVICE; if (e == g_blit) g_blit_alias = 0;
+    enc_bar_after(nil, e, DM_STAGE_ALL, DM_STAGE_ALL, vis);
+    dm_compat_notify_end(e);
+    [(id<MTLCommandEncoder>)e endEncoding]; g_last_end_relaxed = 0; cm_enc_mark(-1);
 }
 static inline void enc_b_end(id e) { m4_end(e); }
 // DM_NVN_BARRIER=game (default the profile's draw_barriers, full unless it says game): draw passes are ordered by the game's own barriers. A draw pass ends with a barrier from its vertex and fragment stages to the fragment, compute and copy stages of
@@ -1638,13 +1805,13 @@ uint64_t mtl_cut_count(void);
 // colour attachment 0 and of the depth / stencil attachment (0: none)
 enum { GP_MAX = 4096 };   // the largest timestamp heap Metal makes
 typedef struct { char kind; uint16_t w, h; uint8_t nc, depth, loads; uint32_t draws, seg; uint64_t pass; uint32_t ld_kb, st_kb; uint16_t cfmt, dfmt; } gp_lab;   // seg: the command buffer (segment) of the submission it is in
-static id<MTL4CounterHeap> g_gp_heap; static gp_lab g_gp_lab[GP_MAX / 2]; static int g_gp_n, g_gp_state, g_gp_cur = -1; static long g_gp_f0 = -2, g_gp_f1, g_gp_every; static uint64_t g_gp_frame;
+static id g_gp_heap; static gp_lab g_gp_lab[GP_MAX / 2]; static int g_gp_n, g_gp_state, g_gp_cur = -1; static long g_gp_f0 = -2, g_gp_f1, g_gp_every; static uint64_t g_gp_frame;
 static const void *g_gp_e;   // the encoder g_gp_cur belongs to: m4_end also ends the upload / diagnostics / present encoders, which may end while a profiled pass is open (#531)
 static _Atomic int g_gp_busy;   // a periodic profile's report has not been printed yet: the heap is still being read
 static uint64_t g_bw_load, g_bw_store, g_gp_bw_l0, g_gp_bw_s0;   // the bandwidth ledger (defined with the pass statistics below) and its values at the last render pass end
 static uint64_t g_stat_pass, g_stat_draw; static _Atomic uint64_t g_cur_frame; static uint32_t g_seg; static uint32_t g_gp_copies, g_gp_disp, g_gp_ubd;   // copies / dispatches encoded (for the compute encoders' labels)
 static int gp_active(void) {
-    if (__builtin_expect(g_gp_f0 == -1, 1)) return 0;
+    if (g_mtl3 || __builtin_expect(g_gp_f0 == -1, 1)) return 0;
     if (g_gp_f0 == -2) { const char *e = getenv("DM_NVN_GPUPROF");
         if (e && !strncmp(e, "every:", 6)) { g_gp_every = atol(e + 6); g_gp_f0 = g_gp_every > 0 ? 0 : -1; if (g_gp_every > 0) MLOG("DM_NVN_GPUPROF: one frame in every %ld profiled", g_gp_every); }
         else { g_gp_f0 = e ? atol(e) : -1; g_gp_f1 = e && strchr(e, '-') ? atol(strchr(e, '-') + 1) : g_gp_f0; }
@@ -1662,111 +1829,186 @@ static void gp_periodic_finish(void) {   // on the submit thread, before the nex
     // g_fence covers all submissions of the sampled frame. No GPU wait or extra command buffer is needed, including for every:1.
     [g_ev notifyListener:listener atValue:g_fence block:^(id<MTLSharedEvent> event, uint64_t value) { (void)event; (void)value; gp_report(n, lab, frame); }];
 }
-static id<MTL4CounterHeap> g_ts_heap; static int g_ts_pend = -1;   // ts_on; pend: the boundary the next encoder writes (ts_stamp)
-static void gp_begin(id e, char kind, MTL4RenderPassDescriptor *d) {   // right after an encoder of the main command buffer is made
+static id g_ts_heap; static int g_ts_pend = -1;   // ts_on; pend: the boundary the next encoder writes (ts_stamp)
+static void gp_begin(id e, char kind, MTLRenderPassDescriptor *d) {   // right after an encoder of the main command buffer is made
     if (g_ts_pend >= 0) { NSUInteger slot = (NSUInteger)g_ts_pend; g_ts_pend = -1;
-        if (kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g_ts_heap atIndex:slot];
-        else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_ts_heap atIndex:slot]; }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                if (kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g_ts_heap atIndex:slot];
+                else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_ts_heap atIndex:slot];
+            }
+        }
+#else
+        (void)slot;
+#endif
+    }
     gp_periodic_finish();
     if (g_gp_every > 0 && g_gp_state == 2 && !atomic_load(&g_gp_busy)) g_gp_state = 0;   // the previous periodic profile has been reported
     if (!gp_active() || g_gp_state == 2) return;
-    if (!g_gp_heap) { MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = GP_MAX; NSError *er = nil;
-        g_gp_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er]; if (!g_gp_heap) { MLOG("[RED] GPUPROF: no counter heap: %s", er.description.UTF8String); g_gp_f0 = -1; return; } }
-    if (!g_gp_state) { g_gp_state = 1; g_gp_n = 0; g_gp_frame = atomic_load(&g_cur_frame); [g_gp_heap invalidateCounterRange:NSMakeRange(0, GP_MAX)]; }
-    if (2 * g_gp_n + 2 > GP_MAX) return;
-    gp_lab l = {kind, 0, 0, 0, 0, 0, kind == 'R' ? (uint32_t)g_stat_draw : g_gp_copies, g_seg, g_stat_pass, 0, 0, 0, 0}; if (kind != 'R') { l.w = (uint16_t)g_gp_disp; l.h = (uint16_t)g_gp_ubd; }
-    if (d) { for (int i = 0; i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i]; if (!c.texture) continue;
-            if (!l.nc) l.cfmt = (uint16_t)c.texture.pixelFormat; l.nc++; l.w = (uint16_t)MAX(c.texture.width >> c.level, 1); l.h = (uint16_t)MAX(c.texture.height >> c.level, 1); l.loads += c.loadAction == MTLLoadActionLoad; }
-        MTLRenderPassDepthAttachmentDescriptor *z = d.depthAttachment;
-        if (z.texture || d.stencilAttachment.texture) l.dfmt = (uint16_t)(z.texture ? z.texture : d.stencilAttachment.texture).pixelFormat;
-        if (z.texture) { l.depth = 1; l.w = (uint16_t)MAX(z.texture.width >> z.level, 1); l.h = (uint16_t)MAX(z.texture.height >> z.level, 1); l.loads += z.loadAction == MTLLoadActionLoad; } }
-    g_gp_lab[g_gp_n] = l; g_gp_cur = g_gp_n; g_gp_e = (__bridge const void *)e;
-    if (kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g_gp_heap atIndex:2 * g_gp_n];
-    else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * g_gp_n];
-    g_gp_n++;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_gp_heap) { MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = GP_MAX; NSError *er = nil;
+            g_gp_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er]; if (!g_gp_heap) { MLOG("[RED] GPUPROF: no counter heap: %s", er.description.UTF8String); g_gp_f0 = -1; return; } }
+        if (!g_gp_state) { g_gp_state = 1; g_gp_n = 0; g_gp_frame = atomic_load(&g_cur_frame); [(id<MTL4CounterHeap>)g_gp_heap invalidateCounterRange:NSMakeRange(0, GP_MAX)]; }
+        if (2 * g_gp_n + 2 > GP_MAX) return;
+        gp_lab l = {kind, 0, 0, 0, 0, 0, kind == 'R' ? (uint32_t)g_stat_draw : g_gp_copies, g_seg, g_stat_pass, 0, 0, 0, 0}; if (kind != 'R') { l.w = (uint16_t)g_gp_disp; l.h = (uint16_t)g_gp_ubd; }
+        if (d) { for (int i = 0; i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i]; if (!c.texture) continue;
+                if (!l.nc) l.cfmt = (uint16_t)c.texture.pixelFormat; l.nc++; l.w = (uint16_t)MAX(c.texture.width >> c.level, 1); l.h = (uint16_t)MAX(c.texture.height >> c.level, 1); l.loads += c.loadAction == MTLLoadActionLoad; }
+            MTLRenderPassDepthAttachmentDescriptor *z = d.depthAttachment;
+            if (z.texture || d.stencilAttachment.texture) l.dfmt = (uint16_t)(z.texture ? z.texture : d.stencilAttachment.texture).pixelFormat;
+            if (z.texture) { l.depth = 1; l.w = (uint16_t)MAX(z.texture.width >> z.level, 1); l.h = (uint16_t)MAX(z.texture.height >> z.level, 1); l.loads += z.loadAction == MTLLoadActionLoad; } }
+        g_gp_lab[g_gp_n] = l; g_gp_cur = g_gp_n; g_gp_e = (__bridge const void *)e;
+        if (kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageVertex intoHeap:g_gp_heap atIndex:2 * g_gp_n];
+        else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * g_gp_n];
+        g_gp_n++;
+    }
+#else
+    (void)e; (void)kind; (void)d;
+#endif
 }
 static void gp_end(id e) {   // right before that encoder ends
     if (g_gp_cur < 0 || (__bridge const void *)e != g_gp_e) return;   // another queue's encoder: the open pass keeps its label and gets its end stamp from its own end
     int k = g_gp_cur; g_gp_cur = -1; g_gp_e = NULL;
     if (g_gp_lab[k].kind == 'R') { g_gp_lab[k].ld_kb = (uint32_t)((g_bw_load - g_gp_bw_l0) >> 10); g_gp_lab[k].st_kb = (uint32_t)((g_bw_store - g_gp_bw_s0) >> 10); }   // since the previous pass end (rp_end); sd_finish has set the stores
     if (g_gp_lab[k].kind == 'R') g_gp_lab[k].draws = (uint32_t)g_stat_draw - g_gp_lab[k].draws; else { g_gp_lab[k].draws = g_gp_copies - g_gp_lab[k].draws; g_gp_lab[k].w = (uint16_t)(g_gp_disp - g_gp_lab[k].w); g_gp_lab[k].h = (uint16_t)(g_gp_ubd - g_gp_lab[k].h); }
-    if (g_gp_lab[k].kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g_gp_heap atIndex:2 * k + 1];
-    else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * k + 1];
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            if (g_gp_lab[k].kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g_gp_heap atIndex:2 * k + 1];
+            else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * k + 1];
+        }
+    }
+#endif
 }
 static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's last command buffer has completed
-    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { free(lab); atomic_store(&g_gp_busy, 0); return; }
-    double tick_ns = 1e9 / (double)[g_dev queryTimestampFrequency], tot[2] = {0}, span = 0; uint64_t t0 = 0, t1 = 0, ld = 0, st = 0; int np = 0;
-    for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (!a || !b || b < a) continue;
-        double us = (b - a) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
-        if (!t0 || a < t0) t0 = a; if (b > t1) t1 = b;
-        if (l->kind == 'R') { np++; ld += l->ld_kb; st += l->st_kb;
-            MLOG("[gpuprof] F%llu %4d %8.1f us render pass %llu %ux%u colors %u depth %u loads %u draws %u start %+.1f seg %u load %u KB store %u KB fmt %u/%u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, l->w, l->h, l->nc, l->depth, l->loads, l->draws, (a - t[0]) * tick_ns / 1e3, l->seg, l->ld_kb, l->st_kb, l->cfmt, l->dfmt); }
-        else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, (a - t[0]) * tick_ns / 1e3, l->seg, l->draws, l->h, l->w); }
-    span = (t1 - t0) * tick_ns / 1e3;
-    MLOG("[gpuprof] frame %llu: render %.2f ms, compute / copy %.2f ms over %d encoders (%d render passes, attachments load %.1f MB store %.1f MB), first start to last end %.2f ms", (unsigned long long)frame, tot[0] / 1e3, tot[1] / 1e3, n, np, ld / 1024.0, st / 1024.0, span / 1e3);
-    free(lab); atomic_store(&g_gp_busy, 0);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && g_gp_heap) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            NSData *r = [(id<MTL4CounterHeap>)g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { free(lab); atomic_store(&g_gp_busy, 0); return; }
+            double tick_ns = 1e9 / (double)[g_dev queryTimestampFrequency], tot[2] = {0}, span = 0; uint64_t t0 = 0, t1 = 0, ld = 0, st = 0; int np = 0;
+            for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (!a || !b || b < a) continue;
+                double us = (b - a) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
+                if (!t0 || a < t0) t0 = a; if (b > t1) t1 = b;
+                if (l->kind == 'R') { np++; ld += l->ld_kb; st += l->st_kb;
+                    MLOG("[gpuprof] F%llu %4d %8.1f us render pass %llu %ux%u colors %u depth %u loads %u draws %u start %+.1f seg %u load %u KB store %u KB fmt %u/%u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, l->w, l->h, l->nc, l->depth, l->loads, l->draws, (a - t[0]) * tick_ns / 1e3, l->seg, l->ld_kb, l->st_kb, l->cfmt, l->dfmt); }
+                else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, (a - t[0]) * tick_ns / 1e3, l->seg, l->draws, l->h, l->w); }
+            span = (t1 - t0) * tick_ns / 1e3;
+            MLOG("[gpuprof] frame %llu: render %.2f ms, compute / copy %.2f ms over %d encoders (%d render passes, attachments load %.1f MB store %.1f MB), first start to last end %.2f ms", (unsigned long long)frame, tot[0] / 1e3, tot[1] / 1e3, n, np, ld / 1024.0, st / 1024.0, span / 1e3);
+            free(lab); atomic_store(&g_gp_busy, 0);
+            return;
+        }
+    }
+#endif
+    (void)n; (void)frame; free(lab); atomic_store(&g_gp_busy, 0);
 }
-static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass(MTL4RenderPassDescriptor *d) { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } g_cm_enc++; cm_enc_mark(2);   // the draw passes (rp_begin_ex); see barrier_game
-    id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; cm_enc_mark(0);
+static inline id enc_r_begin_pass(id d) { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } g_cm_enc++; cm_enc_mark(2);   // the draw passes (rp_begin_ex); see barrier_game
+    id e = cb_render_encoder(g_cb, d); cm_enc_mark(0);
     if (g_last_end_relaxed && !g_game_barrier && barrier_game() && !g_image_heap_n) g_bar_skip++;
-    else { [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; g_bar_full++; }
+    else { enc_bar_queue(g_cb, e, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis()); g_bar_full++; }
     g_game_barrier = 0;
-    [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e;
+    enc_r_set_table(e, g_vt, MTLRenderStageVertex); enc_r_set_table(e, g_ft, MTLRenderStageFragment); gp_begin(e, 'R', (MTLRenderPassDescriptor *)d); return e;
 }
 static inline void enc_r_end_pass(id e) {
     if (!barrier_game() || g_image_heap_n) { m4_end(e); return; }
-    gp_end(e); [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageVertex | MTLStageMesh | MTLStageFragment beforeQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit visibilityOptions:resource_vis()];
-    [DmCompatArgumentTable notifyEncoderEnded:e];
-    [e endEncoding]; g_last_end_relaxed = 1;
+    gp_end(e);
+    enc_bar_after(nil, e, DM_STAGE_VERTEX | DM_STAGE_MESH | DM_STAGE_FRAGMENT, DM_STAGE_FRAGMENT | DM_STAGE_DISPATCH | DM_STAGE_BLIT, nvn_res_vis());
+    dm_compat_notify_end(e);
+    [(id<MTLCommandEncoder>)e endEncoding]; g_last_end_relaxed = 1;
 }
-static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } g_cm_enc++; cm_enc_mark(2); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; cm_enc_mark(0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e; }
+static inline id enc_r_begin(id d) { if (g_blit) { enc_b_end(g_blit); g_blit = nil; } g_cm_enc++; cm_enc_mark(2); id e = cb_render_encoder(g_cb, d); cm_enc_mark(0); enc_bar_queue(g_cb, e, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis()); enc_r_set_table(e, g_vt, MTLRenderStageVertex); enc_r_set_table(e, g_ft, MTLRenderStageFragment); gp_begin(e, 'R', (MTLRenderPassDescriptor *)d); return e; }
 static inline void enc_r_end(id e) { m4_end(e); }
-static inline void enc_r_pso(id<MTL4RenderCommandEncoder> e, id<MTLRenderPipelineState> p) { [e setRenderPipelineState:p]; }
-static inline void enc_r_dss(id<MTL4RenderCommandEncoder> e, id<MTLDepthStencilState> s) { [e setDepthStencilState:s]; }
-static inline void enc_r_viewport(id<MTL4RenderCommandEncoder> e, MTLViewport v) { [e setViewport:v]; }
-static inline void enc_r_scissor(id<MTL4RenderCommandEncoder> e, MTLScissorRect r) { [e setScissorRect:r]; }
-static inline void enc_r_cull(id<MTL4RenderCommandEncoder> e, MTLCullMode m) { [e setCullMode:m]; }
-static inline void enc_r_winding(id<MTL4RenderCommandEncoder> e, MTLWinding w) { [e setFrontFacingWinding:w]; }
-static inline void enc_r_fill(id<MTL4RenderCommandEncoder> e, MTLTriangleFillMode m) { [e setTriangleFillMode:m]; }
-static inline void enc_r_depth_bias(id<MTL4RenderCommandEncoder> e, float u, float s, float c) { [e setDepthBias:u slopeScale:s clamp:c]; }
-static inline void enc_r_depth_clip(id<MTL4RenderCommandEncoder> e, BOOL v) { [e setDepthClipMode:v ? MTLDepthClipModeClip : MTLDepthClipModeClamp]; }
-static inline void enc_r_stencil_ref(id<MTL4RenderCommandEncoder> e, uint32_t f, uint32_t b) { (void)b; [e setStencilReferenceValue:f]; }
-static inline void enc_r_blend_color(id<MTL4RenderCommandEncoder> e, float r, float g, float b, float a) { [e setBlendColorRed:r green:g blue:b alpha:a]; }
-static inline void enc_r_visibility(id<MTL4RenderCommandEncoder> e, MTLVisibilityResultMode m, NSUInteger o) { [e setVisibilityResultMode:m offset:o]; }
+static inline void enc_r_pso(id e, id<MTLRenderPipelineState> p) { [(id<MTLRenderCommandEncoder>)e setRenderPipelineState:p]; }
+static inline void enc_r_dss(id e, id<MTLDepthStencilState> s) { [(id<MTLRenderCommandEncoder>)e setDepthStencilState:s]; }
+static inline void enc_r_viewport(id e, MTLViewport v) { [(id<MTLRenderCommandEncoder>)e setViewport:v]; }
+static inline void enc_r_scissor(id e, MTLScissorRect r) { [(id<MTLRenderCommandEncoder>)e setScissorRect:r]; }
+static inline void enc_r_cull(id e, MTLCullMode m) { [(id<MTLRenderCommandEncoder>)e setCullMode:m]; }
+static inline void enc_r_winding(id e, MTLWinding w) { [(id<MTLRenderCommandEncoder>)e setFrontFacingWinding:w]; }
+static inline void enc_r_fill(id e, MTLTriangleFillMode m) { [(id<MTLRenderCommandEncoder>)e setTriangleFillMode:m]; }
+static inline void enc_r_depth_bias(id e, float u, float s, float c) { [(id<MTLRenderCommandEncoder>)e setDepthBias:u slopeScale:s clamp:c]; }
+static inline void enc_r_depth_clip(id e, BOOL v) { [(id<MTLRenderCommandEncoder>)e setDepthClipMode:v ? MTLDepthClipModeClip : MTLDepthClipModeClamp]; }
+static inline void enc_r_stencil_ref(id e, uint32_t f, uint32_t b) { (void)b; [(id<MTLRenderCommandEncoder>)e setStencilReferenceValue:f]; }
+static inline void enc_r_blend_color(id e, float r, float g, float b, float a) { [(id<MTLRenderCommandEncoder>)e setBlendColorRed:r green:g blue:b alpha:a]; }
+static inline void enc_r_visibility(id e, MTLVisibilityResultMode m, NSUInteger o) { [(id<MTLRenderCommandEncoder>)e setVisibilityResultMode:m offset:o]; }
 // The table persists across encoders and submissions. Track every write to it, including converted streams,
 // transform feedback and shader arguments; helper passes with their own tables do not change this state.
 static id<MTLBuffer> dummy_buf(void);
 static uint64_t dummy_buf_gpu(void);
-static inline void enc_r_vbuf(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
+static inline void enc_r_vbuf(id e, NSUInteger i, uint64_t gpu) {
     (void)e;
     if (i >= 31) return;
     if (!gpu) gpu = dummy_buf_gpu();
     uint32_t bit = 1u << i;
     if (g_vbuf_cache && (g_vt_valid & bit) && g_vt_addr[i] == gpu) { g_vbuf_skip++; return; }
-    if (rec_on()) rec_table_op(RO_T_ADDR, g_vt, gpu, i); else [g_vt setAddress:gpu atIndex:i];
+    enc_tbl_set_addr(g_vt, gpu, i);
     g_vt_addr[i] = gpu; g_vt_valid |= bit; g_vbuf_set++;
 }
-static inline void enc_r_args(id<MTL4RenderCommandEncoder> e, MTLRenderStages s, uint64_t gpu, NSUInteger i) {
+static inline void enc_r_args(id e, MTLRenderStages s, uint64_t gpu, NSUInteger i) {
     if (i >= 31) return;
     if (!gpu) gpu = dummy_buf_gpu();
-    if (s == MTLRenderStageVertex) enc_r_vbuf(e, i, gpu); else if (rec_on()) rec_table_op(RO_T_ADDR, g_ft, gpu, i); else [g_ft setAddress:gpu atIndex:i];
+    if (s == MTLRenderStageVertex) enc_r_vbuf(e, i, gpu); else enc_tbl_set_addr(g_ft, gpu, i);
 }
-static inline void enc_r_draw(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { if (!n) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; g_cm_mdraws++; [e drawPrimitives:p vertexStart:v vertexCount:n]; }
-static inline void enc_r_draw_instanced(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (!n || !i) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; g_cm_mdraws++; [e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
-static inline void enc_r_draw_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, uint64_t gpu) { if (!gpu) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; g_cm_mdraws++; [e drawPrimitives:p indirectBuffer:gpu]; }
-static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { if (!n || !gpu || !len || !i) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; g_cm_mdraws++; [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
-static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) { if (!gpu || !len || !ind) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; g_cm_mdraws++; [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; }
+static inline void enc_r_draw(id e, MTLPrimitiveType p, NSUInteger v, NSUInteger n) { if (!n) return; dm_compat_ensure_args(e); g_cm_mdraws++; [(id<MTLRenderCommandEncoder>)e drawPrimitives:p vertexStart:v vertexCount:n]; }
+static inline void enc_r_draw_instanced(id e, MTLPrimitiveType p, NSUInteger v, NSUInteger n, NSUInteger i, NSUInteger b) { if (!n || !i) return; dm_compat_ensure_args(e); g_cm_mdraws++; [(id<MTLRenderCommandEncoder>)e drawPrimitives:p vertexStart:v vertexCount:n instanceCount:i baseInstance:b]; }
+static inline void enc_r_draw_indirect(id e, MTLPrimitiveType p, uint64_t gpu) {
+    if (!gpu) return;
+    g_cm_mdraws++;
+    if (rec_is_enc(e)) [e drawPrimitives:p indirectBuffer:gpu];
+    else if (g_mtl3) dm_compat_r_draw_ind(e, p, gpu);
+#if DM_HAVE_MTL4_SDK
+    else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)e drawPrimitives:p indirectBuffer:gpu];
+#endif
+}
+static inline void enc_r_draw_indexed(id e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) {
+    if (!n || !gpu || !len || !i) return;
+    g_cm_mdraws++;
+    if (rec_is_enc(e)) [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi];
+    else if (g_mtl3) dm_compat_r_draw_idx(e, p, n, t, gpu, len, i, bv, bi);
+#if DM_HAVE_MTL4_SDK
+    else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi];
+#endif
+}
+static inline void enc_r_draw_indexed_indirect(id e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) {
+    if (!gpu || !len || !ind) return;
+    g_cm_mdraws++;
+    if (rec_is_enc(e)) [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind];
+    else if (g_mtl3) dm_compat_r_draw_idx_ind(e, p, t, gpu, len, ind);
+#if DM_HAVE_MTL4_SDK
+    else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind];
+#endif
+}
+static inline void enc_r_draw_mesh(id e, MTLSize g, MTLSize o, MTLSize m) {
+    if (!g.width) return;
+    dm_compat_ensure_args(e); g_cm_mdraws++;
+    [(id<MTLRenderCommandEncoder>)e drawMeshThreadgroups:g threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+}
+static inline void enc_r_draw_mesh_indirect(id e, uint64_t ind, MTLSize o, MTLSize m) {
+    if (!ind) return;
+    g_cm_mdraws++;
+    if (rec_is_enc(e)) [e drawMeshThreadgroupsWithIndirectBuffer:ind threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+    else if (g_mtl3) dm_compat_r_mesh_ind(e, ind, o, m);
+#if DM_HAVE_MTL4_SDK
+    else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:ind threadsPerObjectThreadgroup:o threadsPerMeshThreadgroup:m];
+#endif
+}
 static void ubd_land_compute(void);
-static inline id<MTL4ComputeCommandEncoder> enc_c_begin(MTLComputePassDescriptor *d) { g_cm_enc++; (void)d; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
+static inline id enc_c_begin(MTLComputePassDescriptor *d) { g_cm_enc++; (void)d; ubd_land_compute(); cm_enc_mark(3); id e = cb_compute_encoder(g_cb); cm_enc_mark(1); enc_bar_queue(g_cb, e, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis()); enc_c_set_table(e, g_ct); gp_begin(e, 'C', nil); return e; }
 static inline id<MTLComputeCommandEncoder> enc_c_begin_concurrent(id<MTLCommandBuffer> cb) { return [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 static inline void enc_c_end(id e) { m4_end(e); }
-static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [e setComputePipelineState:p]; }
-static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { (void)e; if (i >= 31) return; if (!gpu) gpu = dummy_buf_gpu(); if (rec_on()) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i]; }
-static inline void enc_c_dispatch(id e, MTLSize n, MTLSize t) { if (!n.width || !n.height || !n.depth || !t.width || !t.height || !t.depth) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; [e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
-static inline void enc_c_dispatch_indirect(id e, uint64_t ind, MTLSize t) { if (!ind || !t.width || !t.height || !t.depth) return; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t]; }
+static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [(id<MTLComputeCommandEncoder>)e setComputePipelineState:p]; }
+static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { (void)e; if (i >= 31) return; if (!gpu) gpu = dummy_buf_gpu(); enc_tbl_set_addr(g_ct, gpu, i); }
+static inline void enc_c_dispatch(id e, MTLSize n, MTLSize t) { if (!n.width || !n.height || !n.depth || !t.width || !t.height || !t.depth) return; dm_compat_ensure_args(e); [(id<MTLComputeCommandEncoder>)e dispatchThreadgroups:n threadsPerThreadgroup:t]; }
+static inline void enc_c_dispatch_indirect(id e, uint64_t ind, MTLSize t) {
+    if (!ind || !t.width || !t.height || !t.depth) return;
+    if (rec_is_enc(e)) [e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t];
+    else if (g_mtl3) dm_compat_c_dispatch_ind(e, ind, t);
+#if DM_HAVE_MTL4_SDK
+    else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:ind threadsPerThreadgroup:t];
+#endif
+}
 static inline id enc_b_begin(id cb) {
     if (cb == g_cb) { g_cm_enc++; cm_enc_mark(3); }
-    id e = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
+    id e = cb_blit_encoder(cb);
     if (cb == g_cb) cm_enc_mark(1);
     return e; }
 static inline void enc_b_copy_buffer(id e, id<MTLBuffer> s, NSUInteger so, id<MTLBuffer> d, NSUInteger doff, NSUInteger n) { [e copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:doff size:n]; }
@@ -1788,11 +2030,11 @@ static uint64_t g_blit_splits;   // copies / buffer updates / fills that ended a
 uint64_t mtl_blit_splits(void) { return g_blit_splits; }
 static int enc_open(void);
 static int g_blit_ct;   // the open copy encoder has the compute argument table set (dispatches share it, dispatch_enc)
-static id<MTL4ComputeCommandEncoder> blit_open(void) { if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
+static id blit_open(void) { if (!g_blit) { ser_gate(); g_blit = enc_b_begin(g_cb); enc_bar_queue(g_cb, g_blit, DM_STAGE_ALL, DM_STAGE_ALL, nvn_blit_vis()); gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
 static void ubd_flush(void); static int g_nubd;   // the inline updates deferred (see mtl_sub_update)
 static int g_ubd_landing;
-static id<MTL4ComputeCommandEncoder> blit_raw(void) {
-    blit_note(); if (enc_open()) g_blit_splits++; rp_end(); id<MTL4ComputeCommandEncoder> e = blit_open();
+static id blit_raw(void) {
+    blit_note(); if (enc_open()) g_blit_splits++; rp_end(); id e = blit_open();
     if (g_nubd && !g_ubd_landing) { g_ubd_landing = 1; ubd_flush(); g_ubd_landing = 0; }   // deferred inline updates come before this copy or dispatch in command order
     return e;
 }
@@ -1802,7 +2044,7 @@ static void ubd_land_compute(void) { if (g_nubd && !g_ubd_landing) { ubd_land();
 static void blit_barrier(void) {
     static int off = -1; if (off < 0) { const char *e = getenv("DM_NVN_BLIT_ORDER"); off = e && !strcmp(e, "0"); if (off) MLOG("DM_NVN_BLIT_ORDER=0: no barriers inside the copy encoder (diagnostic; brings back the fountain's vertical stripes)"); }
     // Only the stages a compute encoder has: MTLStageAll here fails Metal validation (macOS 27: "must be a valid combination of MTLStages for the current encoder type")
-    if (!off) [g_blit barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
+    if (!off && !g_mtl3) enc_bar_encoder(g_blit, DM_STAGE_DISPATCH | DM_STAGE_BLIT, DM_STAGE_DISPATCH | DM_STAGE_BLIT, nvn_blit_vis());
     g_bw_n = g_br_n = 0; g_blit_ops = 0; g_blit_barriers++;
 }
 uint64_t mtl_blit_barriers(void) { return g_blit_barriers; }
@@ -1832,10 +2074,10 @@ static void drw_drained(void) { g_drain_sub = g_sub_serial; g_drain_other = g_wr
 static int drw_valid(void) { return g_drain_sub == g_sub_serial && !g_drw_over && g_wr_epoch - g_wr_geo == g_drain_other; }
 static int drw_hits(uint64_t lo, uint64_t n) { for (int i = 0; i < g_ndrw; i++) if (lo < g_drw_hi[i] && g_drw_lo[i] < lo + n) return 1; return 0; }
 int nvn_sparse_alias(uint64_t lo, uint64_t hi);   // hle_nvn.c: a sparse guest range may alias another pool at a different address
-static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64_t wlo, uint64_t whi) {
+static id blit_buf(uint64_t rlo, uint64_t rhi, uint64_t wlo, uint64_t whi) {
     g_wr_epoch++;
     g_blit_alias = 1;   // before blit_raw, so an encoder it opens starts with alias visibility
-    id<MTL4ComputeCommandEncoder> e = blit_raw();
+    id e = blit_raw();
     g_blit_alias = 1;   // again: blit_raw may have ended an encoder in between
     // Sparse mappings can join unrelated physical runs, so conservatively order
     // their operations with everything before and after. Ordinary pools keep the
@@ -1847,8 +2089,8 @@ static id<MTL4ComputeCommandEncoder> blit_buf(uint64_t rlo, uint64_t rhi, uint64
     return e;
 }
 // texture copies / readbacks: barrier if anything came before, and later operations must wait for it too
-static id<MTL4ComputeCommandEncoder> blit(void) {
-    id<MTL4ComputeCommandEncoder> e = blit_raw();
+static id blit(void) {
+    id e = blit_raw();
     if (g_blit_ops) blit_barrier();
     g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // record as "everything written": the next operation always gets a barrier
     return e;
@@ -2224,14 +2466,20 @@ static uint64_t rep_ticks(const post_op *o, seg_clk *sc, uint32_t last, uint64_t
     int top = o->type == 0x10; uint64_t ns = 0;
     uint32_t bi = o->seg + !top;
     if (sc && bi < sc->nb && g_ts_heap) {   // Map the GPU boundary through the paired CPU sample. Reading the guest clock later adds CPU scheduling delay to the timestamp.
-        NSData *d = [g_ts_heap resolveCounterRange:NSMakeRange(sc->b[bi], 1)]; const MTL4TimestampHeapEntry *e = d.bytes; MTLTimestamp cpu = 0, gpu = 0; [g_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
-        static double scale; if (!scale) { uint64_t hz = [g_dev queryTimestampFrequency]; scale = hz ? 1e9 / (double)hz : 1; }
-        uint64_t g = cpu ? guest_ns_at_host_time(cpu) : 0;
-        if (e && d.length >= sizeof *e && e->timestamp && g) { double at = (double)e->timestamp * scale, ago = (double)gpu - at; if (ago >= 0 && ago < 2e9 && ago < (double)g) ns = g - (uint64_t)ago; }   // an entry counts at queryTimestampFrequency (24 MHz here), a sample in ns
-        // A stamp from before the submission began is a slot it did not write, the ring's last value there: an encoder with no work writes no relaxed timestamp (Ocarina of Time's
-        // frame-start TIMESTAMP_TOP, alone in its submission, read 1.7 s early and its dynamic resolution kept its floor). Its segment's feedback time stands instead
-        if (ns && sc->begin && ns + 500000 < sc->begin) ns = 0;
-        if (ns) return nvn_timestamp_from_ns(ns);
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                NSData *d = [(id<MTL4CounterHeap>)g_ts_heap resolveCounterRange:NSMakeRange(sc->b[bi], 1)]; const MTL4TimestampHeapEntry *e = d.bytes; MTLTimestamp cpu = 0, gpu = 0; [g_dev sampleTimestamps:&cpu gpuTimestamp:&gpu];
+                static double scale; if (!scale) { uint64_t hz = [g_dev queryTimestampFrequency]; scale = hz ? 1e9 / (double)hz : 1; }
+                uint64_t g = cpu ? guest_ns_at_host_time(cpu) : 0;
+                if (e && d.length >= sizeof *e && e->timestamp && g) { double at = (double)e->timestamp * scale, ago = (double)gpu - at; if (ago >= 0 && ago < 2e9 && ago < (double)g) ns = g - (uint64_t)ago; }   // an entry counts at queryTimestampFrequency (24 MHz here), a sample in ns
+                // A stamp from before the submission began is a slot it did not write, the ring's last value there: an encoder with no work writes no relaxed timestamp (Ocarina of Time's
+                // frame-start TIMESTAMP_TOP, alone in its submission, read 1.7 s early and its dynamic resolution kept its floor). Its segment's feedback time stands instead
+                if (ns && sc->begin && ns + 500000 < sc->begin) ns = 0;
+                if (ns) return nvn_timestamp_from_ns(ns);
+            }
+        }
+#endif
     }
     if (sc && o->seg < last && o->seg < SEG_CLK_N) ns = atomic_load(&sc->t[o->seg][!top]);
     if (!ns) ns = top ? c0 : c1;
@@ -2468,9 +2716,9 @@ uint64_t mtl_sub_commit(void) {
     if (ws_on()) for (int i = 0; i < n; i++) { int k = g_post[i].kind == 2 ? (g_post[i].type == 0 || g_post[i].type == 0x10 ? 3 : 4) : g_post[i].kind == 3 ? 2 : 1; atomic_fetch_add(&g_ws_post[k], 1); }   // 1 event, 2 samples passed, 3 timestamp, 4 other counter
     if (n) memcpy(ops, g_post, n * sizeof *ops);
     NSArray<dispatch_block_t> *commit_blocks = [g_commit_blocks copy];
-    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    id o = dm_commit_opts_new();
     atomic_fetch_add(&g_seg_inflight, 1);
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; atomic_fetch_sub(&g_seg_inflight, 1); for (dispatch_block_t block in commit_blocks) block(); }];
+    dm_commit_opts_add(o, ^(NSError *ferr, double gs, double ge) { (void)ferr; (void)gs; (void)ge; atomic_fetch_sub(&g_seg_inflight, 1); for (dispatch_block_t block in commit_blocks) block(); });
     uint64_t gpu_f = atomic_load(&g_cur_frame); gpu_tag_begin(gpu_f);
     NSString *cctx = @(cctx_snap());
     cbs_list *cbs = cbs_take();
@@ -2480,22 +2728,22 @@ uint64_t mtl_sub_commit(void) {
     pr->n = n; pr->ops = ops; pr->sc = sc; pr->seg_last = seg_last; pr->t_commit = guest_ns(); atomic_store(&pr->claimed, 0); atomic_store(&pr->fence, fence);
     pthread_mutex_unlock(&g_post_mu);
     int lost_test = gpu_lost_test();
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
-        gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
-        if (ws_on()) ws_fb(fence, cb.GPUEndTime);
-        uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
-        char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, cb.error, where);
-        gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
+    dm_commit_opts_add(o, ^(NSError *error, double gpuStart, double gpuEnd) {
+        gpu_tag_done(gpu_f, gpuStart, gpuEnd);
+        if (ws_on()) ws_fb(fence, gpuEnd);
+        uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(gpuStart); c1 = gpu_s_guest_ns(gpuEnd); }
+        if (error) { atomic_store(&g_last_commit_error, 1); res_top_once(error); static int n, nv; int victim = [error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, error.description.UTF8String, gpuStart, gpuEnd); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: %s", (unsigned long long)fence, cctx.UTF8String); MLOG("[RED] command buffer execution error: %s", error.localizedDescription.UTF8String); }
+        char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, error, where);
+        gpu_lost_check(lost_test ? gpu_lost_test_error() : error, "submission");
         post_complete(fence, c0, c1);
         if (atomic_load(&g_gpu_lost)) gpu_lost_release();   // the GPU signals none of these fences
         defer_drain();
-    }];
+    });
     void arena_commit(uint64_t fence); arena_commit(fence);
     res_commit();
     if (g_gp_state == 1 && !gp_active()) { int gn = g_gp_n; gp_lab *gl = malloc(sizeof(gp_lab) * (gn ? gn : 1)); memcpy(gl, g_gp_lab, sizeof(gp_lab) * gn); uint64_t gf = g_gp_frame; g_gp_state = 2; atomic_store(&g_gp_busy, 1);
-        [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { (void)f; gp_report(gn, gl, gf); }]; }
-    [g_cb endCommandBuffer];
+        dm_commit_opts_add(o, ^(NSError *ferr, double gs, double ge) { (void)ferr; (void)gs; (void)ge; gp_report(gn, gl, gf); }); }
+    cb_end(g_cb);
     rec_commit(g_cb, o);
     if (!lost_test) rec_signal(g_ev, fence);
     rec_drain();
@@ -2521,7 +2769,7 @@ static int mtl_wait_at(uint64_t fence, uint64_t timeout_ns, int site) {
     uint64_t w0 = ws_t0();
     if ((site == WS_SYNC || site == WS_SYNC_NEWEST || site == WS_ACQ) && fast_wake() && g_ev && fence <= g_fence) {   // the game's own wait: wake on the GPU's signal (rec_signal(g_ev, fence) after each submission)
         uint64_t ms = timeout_ns / 1000000ull; if (ms > 3600000ull) ms = 3600000ull;
-        if ([g_ev waitUntilSignaledValue:fence timeoutMS:ms]) post_early(fence);
+        if (dm_ev_wait_ms(g_ev, fence, ms)) post_early(fence);
         int ok = g_done >= fence;
         if (ws_on()) { ws_put(site, w0, 1); ws_wake(fence); }
         if (ok || timeout_ns < 1000000ull) return ok;
@@ -3081,7 +3329,7 @@ static id<MTLTexture> tex_upgrade(const tex_t *t, id<MTLTexture> asked, MTLTextu
     if (!upgraded) { RED_ONCE(45, "texture upgrade failed ser=%llu format %lu → %lu usage %#lx", t->serial, (unsigned long)base.pixelFormat, (unsigned long)view_pf, (unsigned long)d.usage); return base; }
     if (!reinterpret) res_add(upgraded);
     id<MTLTexture> upgraded_view = nil;
-    id<MTL4ComputeCommandEncoder> b = backing ? nil : blit();   // shared backing already contains the pixels; copying it onto itself would overlap
+    id b = backing ? nil : blit();   // shared backing already contains the pixels; copying it onto itself would overlap
     NSUInteger slices = base.textureType == MTLTextureType3D ? 1 : base.arrayLength * (base.textureType == MTLTextureTypeCube || base.textureType == MTLTextureTypeCubeArray ? 6 : 1);
     for (NSUInteger l = 0; !backing && l < base.mipmapLevelCount; l++) {
         NSUInteger w = MAX(base.width >> l, 1u), h = MAX(base.height >> l, 1u), z = base.textureType == MTLTextureType3D ? MAX(base.depth >> l, 1u) : 1;
@@ -3132,9 +3380,9 @@ static id<MTLTexture> tex_upgrade_pfv(const tex_t *t, id<MTLTexture> base, MTLPi
 // the same queue executes in commit order ⇒ uploads are always finished before the first sample. Uploads outside a submission are flushed on the spot. The staging area is cut from 32 MB private blocks, held by the command buffer until completion.
 static _Atomic uint64_t g_upload_ns;   // Cumulative time of deswizzle + upload encoding on the submit thread (timing instrumentation)
 static _Atomic uint64_t g_upload_gpu_ns;
-static id<MTL4CommandBuffer> g_up_cb;
+static id g_up_cb;
 static uint64_t g_up_flush_gen = 0;
-static id<MTL4ComputeCommandEncoder> g_up_ce;
+static id g_up_ce;
 static _Atomic int g_up_alloc_busy[3];
 // Waiting for upload batches to finish (g_up_pending, g_up_alloc_busy): the batches' completion handler broadcasts after it updates them, so waiters sleep until then (they used to poll every 0.2–1 ms;
 // Three Houses' loader calls QueueFinish after each resource, each one waited up to a millisecond late). The 10 ms timeout is only a safety net
@@ -3190,24 +3438,18 @@ static void up_flush(void) {
     up_owner_check("up_flush");
     if (!g_up_cb) return;
     if (g_up_ce) {
-        [g_up_ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        enc_bar_after(g_up_cb, g_up_ce, DM_STAGE_DISPATCH, DM_STAGE_ALL, nvn_res_vis());
         m4_end(g_up_ce); g_up_ce = nil;
     }
     id b = nil;
-    if (g_nup_blits) {
-        if ([g_up_cb respondsToSelector:@selector(blitCommandEncoder)]) {
-            b = [g_up_cb blitCommandEncoder];
-        } else {
-            b = g_up_ce = [g_up_cb computeCommandEncoder];
-        }
-    }
-    if (b) [b barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+    if (g_nup_blits) b = cb_blit_encoder(g_up_cb);
+    if (b) enc_bar_queue(g_up_cb, b, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis());
     for (int i = 0; b && i < g_nup_blits; i++) {
         up_blit *x = &g_up_blits[i];
         enc_b_copy_buffer_texture(b, x->src, x->off, x->row, x->image, x->size, x->dst, x->slice, x->level, x->at);
     }
     if (b) { m4_end(b); g_up_ce = nil; }
-    id<MTL4CommandBuffer> cb = g_up_cb;
+    id cb = g_up_cb;
     unsigned slot = (g_up_seq - 1) % 3;
     // Only this upload batch uses its overflow staging. Retire it on upload
     // completion, even when the main rendering submission is still being built.
@@ -3219,16 +3461,16 @@ static void up_flush(void) {
     NSMutableSet *targets = [NSMutableSet setWithArray:g_up_texs]; for (int i = 0; i < g_nup_blits; i++) if (g_up_blits[i].dst) [targets addObject:g_up_blits[i].dst];
     NSArray *dsts = targets.allObjects;
     static int lost_at = -2; static uint64_t batch_n; if (lost_at == -2) { const char *e = getenv("DM_TEST_UP_LOST"); lost_at = e ? atoi(e) : -1; } int fake_lost = dsts.count && lost_at > 0 && (int)++batch_n == lost_at;
-    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    id o = dm_commit_opts_new();
     atomic_fetch_add(&g_up_pending, 1);
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        if (f.error) { MLOG("[RED] upload command buffer execution error: %s", f.error.description.UTF8String); res_top_once(f.error); gpu_lost_check(f.error, "upload"); }
-        if (f.error || fake_lost) {
+    dm_commit_opts_add(o, ^(NSError *error, double gpuStart, double gpuEnd) {
+        if (error) { MLOG("[RED] upload command buffer execution error: %s", error.description.UTF8String); res_top_once(error); gpu_lost_check(error, "upload"); }
+        if (error || fake_lost) {
             os_unfair_lock_lock(&g_up_lost_lk); if (!g_up_lost) g_up_lost = [NSHashTable weakObjectsHashTable]; for (id d in dsts) [g_up_lost addObject:d]; int n = (int)g_up_lost.allObjects.count; atomic_store(&g_up_lost_n, n); os_unfair_lock_unlock(&g_up_lost_lk);
             pthread_mutex_lock(&g_smu); g_ser_gen++; pthread_mutex_unlock(&g_smu);   // Make the view cache of every texture ID take the slow path once (on a cache hit tex_mtl is not passed through and this record is not seen)
             MLOG("%supload command buffer dropped: the %lu textures of this batch are marked unwritten and re-uploaded on next use (%d awaiting re-upload)", fake_lost ? "DM_TEST_UP_LOST: " : "", (unsigned long)dsts.count, n);
         }
-        double d = f.GPUEndTime - f.GPUStartTime;
+        double d = gpuEnd - gpuStart;
         if (d > 0) atomic_fetch_add(&g_upload_gpu_ns, (uint64_t)(d * 1e9));
         @autoreleasepool {
             for (id<MTLResource> obj in staging) res_remove(obj);
@@ -3239,9 +3481,9 @@ static void up_flush(void) {
         atomic_store(&g_up_alloc_busy[slot], 0);
         atomic_fetch_sub(&g_up_pending, 1);
         up_wake();
-    }];
+    });
     res_commit();
-    [cb endCommandBuffer];
+    cb_end(cb);
     rec_commit_upload(cb, o);
     // Outside a submission nothing else hands the encode thread its current block until the next submission, so a batch flushed on the spot stayed a record and every wait for it
     // (nvnQueueFinish on any thread, up_begin on another) waited for that submission: hand it over now (from PR #141, which found the nvnQueueFinish half)
@@ -3265,15 +3507,12 @@ static void up_begin(void) {
     up_wait_zero(&g_up_alloc_busy[slot], WS_UPALLOC);
     atomic_store(&g_up_alloc_busy[slot], 1); g_up_cur_slot = slot;
     g_up_batch_bytes = 0; g_up_over_used = 0;
-    [g_up_alloc4[slot] reset];
-    g_up_cb = [g_dev newCommandBuffer];
-    if (g_res && [g_up_cb respondsToSelector:@selector(useResidencySet:)]) {
-        [g_up_cb useResidencySet:g_res];
-    }
-    [g_up_cb beginCommandBufferWithAllocator:g_up_alloc4[slot]];
-    g_up_ce = [g_up_cb computeCommandEncoder];
-    [g_up_ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
-    [g_up_ce setArgumentTable:g_up_ct];
+    dm_alloc_reset(g_up_alloc4[slot]);
+    g_up_cb = dm_cb_new(g_dev, g_q4, g_res);
+    cb_begin(g_up_cb, g_up_alloc4[slot]);
+    g_up_ce = cb_compute_encoder(g_up_cb);
+    enc_bar_queue(g_up_cb, g_up_ce, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis());
+    enc_c_set_table(g_up_ce, g_up_ct);
     if (!g_up_texs) g_up_texs = [NSMutableArray array];
     if (!g_up_keep) g_up_keep = [NSMutableArray array];
 }
@@ -3289,7 +3528,14 @@ static void up_diag(void) { @autoreleasepool {
     int chg = g_up_swaps != said_swaps, fol = follow && now - last_ns >= 5000000000ull; if ((!chg && !fol) || lines >= 200) return;
     if (chg && last_ns && now - last_ns < 1000000000ull) return; last_ns = now; said_swaps = g_up_swaps; lines++; follow = chg;
     unsigned long alive = 0, inres = 0; uint64_t abytes = 0; NSArray *olds = g_up_old.allObjects;
-    pthread_mutex_lock(&g_res_mu); unsigned long nres = g_res ? (unsigned long)g_res.allocationCount : 0; for (id<MTLBuffer> o in olds) { alive++; abytes += o.length; inres += [g_res_objects containsObject:o]; } pthread_mutex_unlock(&g_res_mu);
+    pthread_mutex_lock(&g_res_mu);
+    unsigned long nres = (unsigned long)g_res_objects.count;
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (g_res) nres = (unsigned long)((id<MTLResidencySet>)g_res).allocationCount;
+    }
+#endif
+    for (id<MTLBuffer> o in olds) { alive++; abytes += o.length; inres += [g_res_objects containsObject:o]; } pthread_mutex_unlock(&g_res_mu);
     pthread_mutex_lock(&g_deferred_mu); unsigned long ndef = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
     MLOG("upload staging blocks%s: %llu created in total, swapped within a batch %llu times (%llu MB of old blocks swapped out); swapped-out blocks still alive now %lu, %llu MB, still in the residency set %lu; GPU allocated %llu MB, residency set %lu objects, deferred-release queue %lu", fol && !chg ? " (settled)" : "",
          (unsigned long long)g_up_blocks_new, (unsigned long long)g_up_swaps, (unsigned long long)(g_up_swap_bytes >> 20), alive, (unsigned long long)(abytes >> 20), inres, (unsigned long long)(g_dev.currentAllocatedSize >> 20), nres, ndef);
@@ -3497,7 +3743,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                 if(ok){[g_up_texs addObject:mt];g_direct_uploads++;up_flush();res_commit();rec_publish();return mt;}
                 // Any encoded writes must finish before fallback copies replace
                 // them; both versions read the same source and write all texels.
-                [g_up_ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+                enc_bar_encoder(g_up_ce, DM_STAGE_DISPATCH, DM_STAGE_DISPATCH, DM_VIS_DEVICE);
             }
         }
         uint64_t prev_up_gen = g_up_flush_gen;
@@ -3598,7 +3844,12 @@ static int sp_slot(uint32_t *out) {   // caller holds g_sp_mu
     g_sp_nlate = k;
     if (!g_sp_nfree) {
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
-        hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = (NSUInteger)SP_HEAP_TILES * SP_TILE; hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+        hd.type = MTLHeapTypePlacement; hd.storageMode = MTLStorageModePrivate; hd.size = (NSUInteger)SP_HEAP_TILES * SP_TILE;
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
+        }
+#endif
         id<MTLHeap> h = [g_dev newHeapWithDescriptor:hd];
         if (!h) { RED_ONCE(144, "cannot make a 256 MB placement heap for sparse tiles (%llu tiles mapped)", (unsigned long long)g_sp_live); return 0; }
         if (!g_sp_heaps) g_sp_heaps = [NSMutableArray array];
@@ -3693,49 +3944,58 @@ void mtl_sp_phys_gone(const void *mem, uint64_t size) {
 // its tail one Metal tile, and at least SP_MIN made whole. gpu: one the GPU writes (tex_mtl_'s GPU texture path, tex_desc(t, 0)), whose tiles get no upload
 static NvSparse *sparse_make(const tex_t *t, int gpu, __strong id<MTLTexture> *made) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_SPARSE_TILES"); on = !e || atoi(e); }
-    if (!on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format)) return nil;
-    uint32_t tw, th, td; int n = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
-    if (n <= 0 || n > 15 || td != 1 || t->d.levels > 16) return nil;
-    MTLTextureDescriptor *d = tex_desc(t, !gpu); if (!d) return nil;
-    MTLSize ms = [g_dev sparseTileSizeWithTextureType:d.textureType pixelFormat:d.pixelFormat sampleCount:1 sparsePageSize:MTLSparsePageSize64];
-    if (ms.width != tw || ms.height != th || ms.depth != 1) { static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu format %#x: Metal's tile %lux%lu is not NVN's %ux%u, made whole", (unsigned long long)t->serial, t->d.format, (unsigned long)ms.width, (unsigned long)ms.height, tw, th); return nil; }
-    MTLSizeAndAlign sa = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
-    if (sa.size < SP_MIN) return nil;
-    NvSparse *s = [NvSparse new];
-    s->gpu = gpu; s->tw = tw; s->th = th; s->ntiled = (uint32_t)n; s->levels = (uint32_t)d.mipmapLevelCount; s->layers = (uint32_t)MAX(d.arrayLength, 1u); s->layer_size = t->L.layer_size;
-    uint32_t k = 0;
-    for (uint32_t l = 0; l < s->ntiled; l++) {
-        uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u);
-        s->tiles_x[l] = (w + tw - 1) / tw; s->tiles_y[l] = (h + th - 1) / th; s->loff_t[l] = k; k += s->tiles_x[l] * s->tiles_y[l];
-        s->loff[l] = nvn_tex_level_offset(&t->d, l);
-        uint64_t next = l + 1 < s->levels ? nvn_tex_level_offset(&t->d, l + 1) : s->layer_size;
-        if (next - s->loff[l] != (uint64_t)s->tiles_x[l] * s->tiles_y[l] * SP_TILE) { static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu: level %u is not whole tiles (%#llx bytes), made whole", (unsigned long long)t->serial, l, (unsigned long long)(next - s->loff[l])); return nil; }
+    if (g_mtl3 || !on || !t->pool || !nvn_sparse_pool(t->pool) || !t->mem || (t->d.target != NVN_TEXTURE_TARGET_2D && t->d.target != 4) || t->d.samples > 1 || rb_packed_shift(t->d.format)) return nil;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        uint32_t tw, th, td; int n = nvn_tex_sparse_tiles(&t->d, &tw, &th, &td);
+        if (n <= 0 || n > 15 || td != 1 || t->d.levels > 16) return nil;
+        MTLTextureDescriptor *d = tex_desc(t, !gpu); if (!d) return nil;
+        MTLSize ms = [g_dev sparseTileSizeWithTextureType:d.textureType pixelFormat:d.pixelFormat sampleCount:1 sparsePageSize:MTLSparsePageSize64];
+        if (ms.width != tw || ms.height != th || ms.depth != 1) { static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu format %#x: Metal's tile %lux%lu is not NVN's %ux%u, made whole", (unsigned long long)t->serial, t->d.format, (unsigned long)ms.width, (unsigned long)ms.height, tw, th); return nil; }
+        MTLSizeAndAlign sa = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
+        if (sa.size < SP_MIN) return nil;
+        NvSparse *s = [NvSparse new];
+        s->gpu = gpu; s->tw = tw; s->th = th; s->ntiled = (uint32_t)n; s->levels = (uint32_t)d.mipmapLevelCount; s->layers = (uint32_t)MAX(d.arrayLength, 1u); s->layer_size = t->L.layer_size;
+        uint32_t k = 0;
+        for (uint32_t l = 0; l < s->ntiled; l++) {
+            uint32_t w = MAX(t->d.width >> l, 1u), h = MAX(t->d.height >> l, 1u);
+            s->tiles_x[l] = (w + tw - 1) / tw; s->tiles_y[l] = (h + th - 1) / th; s->loff_t[l] = k; k += s->tiles_x[l] * s->tiles_y[l];
+            s->loff[l] = nvn_tex_level_offset(&t->d, l);
+            uint64_t next = l + 1 < s->levels ? nvn_tex_level_offset(&t->d, l + 1) : s->layer_size;
+            if (next - s->loff[l] != (uint64_t)s->tiles_x[l] * s->tiles_y[l] * SP_TILE) { static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu: level %u is not whole tiles (%#llx bytes), made whole", (unsigned long long)t->serial, l, (unsigned long long)(next - s->loff[l])); return nil; }
+        }
+        s->tail_at = k; s->per_layer = k + (s->ntiled < s->levels);
+        s->tail_off = s->ntiled < s->levels ? nvn_tex_level_offset(&t->d, s->ntiled) : s->layer_size;
+        // Every usage a later view or clear would ask for from the start: an upgrade (tex_upgrade) would have to remake the texture whole. A sparse texture gets no lossless compression from them to lose,
+        // and without optimized contents no metadata for the whole texture either (184 MB for an 8192x8192x68 RGBA8 array on an M6)
+        d.placementSparsePageSize = MTLSparsePageSize64; d.allowGPUOptimizedContents = NO;
+        d.usage |= MTLTextureUsagePixelFormatView | (fmt_compressed(t->d.format) ? 0 : MTLTextureUsageRenderTarget);
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+        if (!mt) { RED_ONCE(145, "cannot make a placement sparse texture %ux%ux%u format %#x", t->d.width, t->d.height, t->d.depth, t->d.format); return nil; }
+        if (s->ntiled < s->levels && (mt.firstMipmapInTail != s->ntiled || mt.tailSizeInBytes != SP_TILE)) {   // with no tail (every level tiled) Metal's tail lies past the last level
+            static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu: Metal's tail starts at level %lu (%lu bytes), NVN's at %u, made whole", (unsigned long long)t->serial, (unsigned long)mt.firstMipmapInTail, (unsigned long)mt.tailSizeInBytes, s->ntiled);
+            return nil;
+        }
+        s->tex = mt; *made = mt; res_add(mt);
+        s->slot = calloc((size_t)s->layers * s->per_layer, sizeof *s->slot); s->nmap = calloc(s->ntiled + 1, sizeof *s->nmap);
+        if (!s->slot || !s->nmap) MDIE("sparse texture tile table");
+        s->gen = 0; s->stamp = 0;
+        static int nl; if (nl++ < 20) MLOG("sparse texture ser=%llu %ux%ux%u format %#x levels %u: placement sparse%s, %u tiles a layer (%llu MB made whole)", (unsigned long long)t->serial, t->d.width, t->d.height, s->layers,
+                                            t->d.format, s->levels, gpu ? " (GPU-written)" : "", s->per_layer, (unsigned long long)(sa.size >> 20));
+        return s;
     }
-    s->tail_at = k; s->per_layer = k + (s->ntiled < s->levels);
-    s->tail_off = s->ntiled < s->levels ? nvn_tex_level_offset(&t->d, s->ntiled) : s->layer_size;
-    // Every usage a later view or clear would ask for from the start: an upgrade (tex_upgrade) would have to remake the texture whole. A sparse texture gets no lossless compression from them to lose,
-    // and without optimized contents no metadata for the whole texture either (184 MB for an 8192x8192x68 RGBA8 array on an M6)
-    d.placementSparsePageSize = MTLSparsePageSize64; d.allowGPUOptimizedContents = NO;
-    d.usage |= MTLTextureUsagePixelFormatView | (fmt_compressed(t->d.format) ? 0 : MTLTextureUsageRenderTarget);
-    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
-    if (!mt) { RED_ONCE(145, "cannot make a placement sparse texture %ux%ux%u format %#x", t->d.width, t->d.height, t->d.depth, t->d.format); return nil; }
-    if (s->ntiled < s->levels && (mt.firstMipmapInTail != s->ntiled || mt.tailSizeInBytes != SP_TILE)) {   // with no tail (every level tiled) Metal's tail lies past the last level
-        static int nl; if (nl++ < 4) MLOG("sparse texture ser=%llu: Metal's tail starts at level %lu (%lu bytes), NVN's at %u, made whole", (unsigned long long)t->serial, (unsigned long)mt.firstMipmapInTail, (unsigned long)mt.tailSizeInBytes, s->ntiled);
-        return nil;
-    }
-    s->tex = mt; *made = mt; res_add(mt);
-    s->slot = calloc((size_t)s->layers * s->per_layer, sizeof *s->slot); s->nmap = calloc(s->ntiled + 1, sizeof *s->nmap);
-    if (!s->slot || !s->nmap) MDIE("sparse texture tile table");
-    s->gen = 0; s->stamp = 0;
-    static int nl; if (nl++ < 20) MLOG("sparse texture ser=%llu %ux%ux%u format %#x levels %u: placement sparse%s, %u tiles a layer (%llu MB made whole)", (unsigned long long)t->serial, t->d.width, t->d.height, s->layers,
-                                        t->d.format, s->levels, gpu ? " (GPU-written)" : "", s->per_layer, (unsigned long long)(sa.size >> 20));
-    return s;
+#else
+    (void)gpu; (void)made;
+#endif
+    return nil;
 }
 
-typedef struct { id<MTLHeap> heap; MTL4UpdateSparseTextureMappingOperation *op; size_t n, cap; } sp_ops;
+#if DM_HAVE_MTL4_SDK
+typedef struct { id<MTLHeap> heap; void *op; size_t n, cap; } sp_ops;
+API_AVAILABLE(ios(26.0), macos(26.0))
 static void sp_op(sp_ops *o, MTL4UpdateSparseTextureMappingOperation x) {
-    if (o->n == o->cap) { o->cap = o->cap ? 2 * o->cap : 64; o->op = realloc_or_die(o->op, o->cap * sizeof *o->op, "the sparse mapping operations"); }
-    o->op[o->n++] = x;
+    if (o->n == o->cap) { o->cap = o->cap ? 2 * o->cap : 64; o->op = realloc_or_die(o->op, o->cap * sizeof(MTL4UpdateSparseTextureMappingOperation), "the sparse mapping operations"); }
+    ((MTL4UpdateSparseTextureMappingOperation *)o->op)[o->n++] = x;
 }
 // One look at a texture's tiles: the mapping operations by heap (unmaps, with no heap, last) and the staging of what is uploaded
 typedef struct { NvSparse *s; const tex_t *t; id<MTLTexture> tex; sp_ops *ops; uint32_t nheaps; uint8_t *tile, *tail; id<MTLBuffer> stg; size_t stg_off; uint64_t up, unmapped, stamp; int bw, bh, bpb, force; } sp_look;
@@ -3745,6 +4005,7 @@ static void sp_stg(sp_look *c, size_t n) {
     up_begin(); res_add(c->stg); [g_up_keep addObject:c->stg]; c->stg_off = 0;
 }
 // Tile i of layer y (the tail at s->tail_at): the game has mapped all its pages or not, and the Metal tile follows; its content is uploaded when it is newly mapped or its pages were written. Caller holds g_sp_mu
+API_AVAILABLE(ios(26.0), macos(26.0))
 static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
     NvSparse *s = c->s; const tex_t *t = c->t;
     int is_tail = i == s->tail_at; uint32_t l = 0, tx = 0, ty = 0;
@@ -3804,6 +4065,7 @@ static void sp_tile(sp_look *c, uint32_t y, uint32_t i) {
     c->up++;
 }
 // The tiles of the guest range [lo, hi) of the texture
+API_AVAILABLE(ios(26.0), macos(26.0))
 static void sp_range(sp_look *c, uint64_t lo, uint64_t hi) {
     NvSparse *s = c->s; uint64_t base = (uint64_t)(uintptr_t)c->t->mem, end = base + (uint64_t)s->layers * s->layer_size;
     if (lo < base) lo = base;
@@ -3820,6 +4082,7 @@ static int sp_cmp(const void *a, const void *b) { uint64_t x = *(const uint64_t 
 // The game's mappings into the texture since the last look: tiles mapped now get a heap tile and their content, tiles unmapped give theirs back. All the tiles at the first look or when the pool's
 // log has moved on past it, else those of the requests since (sorted and joined: a tile is handled once). The mapping operations go to the queue ahead of the upload batch that writes the tiles (rec_queue_block).
 // whole 2: only the tiles mapped now, for one a write to its pages has changed; 3: all of those again, an upload batch having been dropped (up_lost_take)
+API_AVAILABLE(ios(26.0), macos(26.0))
 static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
     id<MTLTexture> stex = s->tex; if (!stex) return;
     enum { RANGES = 4096 }; uint64_t (*ranges)[2] = NULL; int nr = -1;
@@ -3843,20 +4106,29 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
     for (uint32_t k = 0; k <= c.nheaps; k++) {   // the unmaps first: a tile moving to another shared slot is unmapped, then mapped again
         uint32_t h = k ? k - 1 : c.nheaps;
         if (!c.ops[h].n) continue;
-        id<MTLHeap> heap = c.ops[h].heap; MTL4UpdateSparseTextureMappingOperation *op = c.ops[h].op; size_t n = c.ops[h].n;
-        rec_queue_block(^{ [g_q4 updateTextureMappings:stex heap:heap operations:op count:n]; free(op); });
+        id<MTLHeap> heap = c.ops[h].heap; MTL4UpdateSparseTextureMappingOperation *op = (MTL4UpdateSparseTextureMappingOperation *)c.ops[h].op; size_t n = c.ops[h].n;
+        rec_queue_block(^{ if (@available(iOS 26.0, macOS 26.0, *)) { [g_q4 updateTextureMappings:stex heap:heap operations:op count:n]; } free(op); });
     }
     free(c.ops);
     if (c.up && !s->gpu) { [g_up_texs addObject:stex]; if (!g_cb) up_flush(); }
     static uint64_t looks; if (c.up || c.unmapped) { looks++; if (looks <= 20 || looks % 500 == 0) MLOG("sparse texture ser=%llu: %llu tiles uploaded, %llu unmapped; %llu tiles mapped in all (%llu of them shared by physical memory), peak %llu (%llu MB)", (unsigned long long)t->serial,
                                                         (unsigned long long)c.up, (unsigned long long)c.unmapped, (unsigned long long)g_sp_live, (unsigned long long)g_sp_shared, (unsigned long long)g_sp_peak, (unsigned long long)(g_sp_peak * SP_TILE >> 20)); }
 }
+#endif
 // A look when the texture is resolved: only a new mapping request in its pool costs anything, or a write to a page behind a tile, which no game seen does to a tile it keeps mapped (none of 42,072
 // in Mario Kart World's first race): at most once a second, as the look goes over every mapped tile, so a rewritten tile can show its old content for that long
 static inline void sparse_look(NvSparse *s, const tex_t *t) {
-    if (nvn_sparse_log_seq(t->pool) != s->seq) sparse_sync(s, t, 0);
-    if (atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && !s->gpu && up_lost_take(s->tex)) { sparse_sync(s, t, 3); return; }
-    if (!s->gpu && nvn_dirty_sparse_writes() != s->wseen && atomic_load(&g_cur_frame) - s->wframe >= 60) sparse_sync(s, t, 2);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            if (nvn_sparse_log_seq(t->pool) != s->seq) sparse_sync(s, t, 0);
+            if (atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && !s->gpu && up_lost_take(s->tex)) { sparse_sync(s, t, 3); return; }
+            if (!s->gpu && nvn_dirty_sparse_writes() != s->wseen && atomic_load(&g_cur_frame) - s->wframe >= 60) sparse_sync(s, t, 2);
+        }
+    }
+#else
+    (void)s; (void)t;
+#endif
 }
 static char g_sp_key;   // a GPU texture's NvSparse, as its associated object
 // A GPU-written placement sparse texture follows the game's mappings when it is resolved again (tex_mtl_)
@@ -3879,9 +4151,14 @@ static void sparse_gpu_wrote(const tex_t *t) {
 }
 // A GPU texture in a sparse pool made placement sparse (sparse_make with gpu): nil when it does not qualify
 static id<MTLTexture> sparse_gpu_make(const tex_t *t) {
+    if (g_mtl3) return nil;
     id<MTLTexture> made = nil; NvSparse *ps = sparse_make(t, 1, &made); if (!ps) return nil;
     objc_setAssociatedObject(made, &g_sp_key, ps, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    sparse_sync(ps, t, 1);
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        sparse_sync(ps, t, 1);
+    }
+#endif
     return made;
 }
 // Zero newly created non-packaged textures: a new Metal texture's content is undefined, while a freshly mapped memory pool on the Switch reads as 0. Games depend on it: SMBW's fountain water surface uses a 512×1 RGBA16F wave texture
@@ -3928,17 +4205,17 @@ static void tex_zero_fill(id<MTLTexture> mt) {
         if (g_up_ce) { m4_end(g_up_ce); g_up_ce = nil; }
         NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
         for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) for (NSUInteger y = 0; y < slices; y++) {
-            MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
+            MTLRenderPassDescriptor *pd = (MTLRenderPassDescriptor *)dm_rp_new();
             if (depth) { pd.depthAttachment.texture = mt; pd.depthAttachment.level = l; pd.depthAttachment.slice = y;
                 pd.depthAttachment.loadAction = MTLLoadActionClear; pd.depthAttachment.storeAction = MTLStoreActionStore; pd.depthAttachment.clearDepth = 0; }
             if (stencil) { pd.stencilAttachment.texture = mt; pd.stencilAttachment.level = l; pd.stencilAttachment.slice = y;
                 pd.stencilAttachment.loadAction = MTLLoadActionClear; pd.stencilAttachment.storeAction = MTLStoreActionStore; pd.stencilAttachment.clearStencil = 0; }
-            id<MTL4RenderCommandEncoder> e = [g_up_cb renderCommandEncoderWithDescriptor:pd];
-            [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; m4_end(e);
+            id e = cb_render_encoder(g_up_cb, pd);
+            enc_bar_queue(g_up_cb, e, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis()); m4_end(e);
         }
-        g_up_ce = [g_up_cb computeCommandEncoder];
-        [g_up_ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
-        [g_up_ce setArgumentTable:g_up_ct]; [g_up_texs addObject:mt];
+        g_up_ce = cb_compute_encoder(g_up_cb);
+        enc_bar_queue(g_up_cb, g_up_ce, DM_STAGE_ALL, DM_STAGE_ALL, nvn_res_vis());
+        enc_c_set_table(g_up_ce, g_up_ct); [g_up_texs addObject:mt];
         if (!g_cb) up_flush();
         return;
     }
@@ -4515,7 +4792,11 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         if (!pk && !have && !(t->pool && nvn_sparse_pool(t->pool)) && (pk = pkg_shared(t))) tex_put(t->serial, pk);   // another object over the same bytes (NvPkgRef)
         if (pk && pk->ps) { sparse_look(pk->ps, t); return pk->tex; }   // a placement sparse texture: its tiles follow the game's mappings
         if (!pk) { id<MTLTexture> made = nil; NvSparse *ps = sparse_make(t, 0, &made);
-            if (ps) { pk = [NvPkg new]; pk->ps = ps; pk->tex = made; pk->sparse = 1; sparse_sync(ps, t, 1); tex_put(t->serial, pk); return pk->tex; } }
+            if (ps) { pk = [NvPkg new]; pk->ps = ps; pk->tex = made; pk->sparse = 1;
+#if DM_HAVE_MTL4_SDK
+                if (@available(iOS 26.0, macOS 26.0, *)) { sparse_sync(ps, t, 1); }
+#endif
+                tex_put(t->serial, pk); return pk->tex; } }
         if (pk) {   // Already uploaded: check the covered pages only if there has been a guest write since the last check
             if (g_nabs) pkg_absorb_take(pk, t);
             if (g_nabsp && pkg_absorb_waits(t->serial)) return pk->view ? pk->view : pk->tex;
@@ -4644,7 +4925,14 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     unsigned long long dr = rss_mb > last_rss ? rss_mb - last_rss : last_rss - rss_mb, dg = gpu > last_gpu ? gpu - last_gpu : last_gpu - gpu;
     if (lines >= 400 || (lines && dr < 64 && dg < 64 && frame - last_frame < 3000)) return; lines++; last_rss = rss_mb; last_gpu = gpu; last_frame = frame;
     pthread_mutex_lock(&g_deferred_mu); unsigned long nd = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
-    pthread_mutex_lock(&g_res_mu); unsigned long nr = g_res ? (unsigned long)g_res.allocationCount : (unsigned long)g_res_objects.count; pthread_mutex_unlock(&g_res_mu);
+    pthread_mutex_lock(&g_res_mu);
+    unsigned long nr = (unsigned long)g_res_objects.count;
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (g_res) nr = (unsigned long)((id<MTLResidencySet>)g_res).allocationCount;
+    }
+#endif
+    pthread_mutex_unlock(&g_res_mu);
     int live = 0, peak = 0, cap = 0; nvn_dirty_stat(&live, &peak, &cap);
     pthread_mutex_lock(&g_smu); unsigned ns = g_by_serial.n, ashared = g_alias.n, nghost = g_ghost.n, nwait = g_retire_held.n; uint64_t ghost_puts = g_ghost_puts;
     unsigned aorph = 0;   // shared textures no live texture object or finalized serial resolves to: kept only until their storage is taken over or their pool goes (alias_take_over)
@@ -4670,8 +4958,8 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
       MLOG("texture views by texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total; texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
            "(tbuf_as_2d); texture type mismatches no view bridges %llu in total (tex_mis_note)",
            vn, (unsigned long long)vh, (unsigned long long)vm, (unsigned long long)tb, (unsigned long long)tm, (unsigned long long)tf, (unsigned long long)tc, (unsigned long long)(tcb >> 20), (unsigned long long)mtl_tex_mis_count()); }
-    if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 200; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(g_alloc4[i].allocatedSize >> 20));
-        for (int i = 0; i < 3 && o < 240; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu pres%d %llu", i, (unsigned long long)(g_up_alloc4[i].allocatedSize >> 20), i, (unsigned long long)(g_present_alloc4[i].allocatedSize >> 20));
+    if (g_allocprof > 0) { char ab[256]; int o = 0; for (int i = 0; i < g_alloc_n && o < 200; i++) o += snprintf(ab + o, sizeof ab - o, " #%d %llu MB", i, (unsigned long long)(dm_alloc_size(g_alloc4[i]) >> 20));
+        for (int i = 0; i < 3 && o < 240; i++) o += snprintf(ab + o, sizeof ab - o, " up%d %llu pres%d %llu", i, (unsigned long long)(dm_alloc_size(g_up_alloc4[i]) >> 20), i, (unsigned long long)(dm_alloc_size(g_present_alloc4[i]) >> 20));
         MLOG("command allocator usage:%s", ab);
         if (g_allocprof == 2 && g_cm_sub_n) { int top[6] = {-1, -1, -1, -1, -1, -1}; char cl[400]; int co = 0;
             for (int op = 0; op < 64; op++) for (int k = 0; k < 6; k++) if (top[k] < 0 || g_cm_op[op] > g_cm_op[top[k]]) { for (int j = 5; j > k; j--) top[j] = top[j - 1]; top[k] = op; break; }
@@ -4772,22 +5060,39 @@ static void rr_begin(void), rr_finish(int ranged);
 static void rr_snap(const p_draw *, const p_draw_idx *);
 static void rr_reset(void);
 #endif
-static id<MTL4RenderCommandEncoder> g_enc;
+static id g_enc;
 // Segment timestamps retain the existing GPU boundaries every cut_draws() draws, even when sub_cut keeps the command buffer open.
 // The encode-thread path keeps its existing feedback-based segment fallback; its exact BOTTOM stamps are recorded by DmRecCB independently of this heap.
 enum { TS_SLOTS = 4096 };   // the largest timestamp heap Metal makes
 static uint32_t g_ts_next; static int g_ts_state, g_ts_s0;   // state: 0 not tried, 1 on, -1 off; s0: the slot of this submission's first boundary
 static int ts_on(void) {
+    if (g_mtl3) return 0;
+#if DM_HAVE_MTL4_SDK
     if (!g_ts_state) { g_ts_state = -1;
-        if (seg_ts() && !rec_on()) { MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = TS_SLOTS; NSError *er = nil;
-            g_ts_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er];
-            if (g_ts_heap) g_ts_state = 1; else MLOG("[RED] counter timestamps: no counter heap (%s): every segment boundary stays a commit", er.description.UTF8String); } }
+        if (seg_ts() && !rec_on()) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = TS_SLOTS; NSError *er = nil;
+                g_ts_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er];
+                if (g_ts_heap) g_ts_state = 1; else MLOG("[RED] counter timestamps: no counter heap (%s): every segment boundary stays a commit", er.description.UTF8String);
+            }
+        }
+    }
     return g_ts_state > 0;
+#else
+    return 0;
+#endif
 }
 static int ts_stamp(void) {   // no render encoder open. Written at the start of the next encoder (ts_encoder), as a write between encoders cost the GPU 0.6 ms a frame at about 8 boundaries; boundaries with nothing between them are one time
     if (g_ts_pend >= 0) return g_ts_pend;
-    int slot = (int)(g_ts_next++ % TS_SLOTS); [g_ts_heap invalidateCounterRange:NSMakeRange((NSUInteger)slot, 1)];
-    if (g_blit) [g_blit writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_ts_heap atIndex:(NSUInteger)slot]; else g_ts_pend = slot;
+    int slot = (int)(g_ts_next++ % TS_SLOTS);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [(id<MTL4CounterHeap>)g_ts_heap invalidateCounterRange:NSMakeRange((NSUInteger)slot, 1)];
+            if (g_blit) [(id<MTL4ComputeCommandEncoder>)g_blit writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_ts_heap atIndex:(NSUInteger)slot]; else g_ts_pend = slot;
+        }
+    }
+#endif
     return slot;
 }
 static uint64_t g_ts_begin;   // guest ns when this submission began encoding: no GPU timestamp of it is earlier (rep_ticks)
@@ -4862,7 +5167,7 @@ static uint64_t att_bytes(id<MTLTexture> t, NSUInteger level) {
 static NSUInteger mip_extent(NSUInteger size, NSUInteger level) {
     return level < sizeof(size) * 8 ? MAX(size >> level, 1) : 1;
 }
-static void pass_dims(MTL4RenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w, NSUInteger *h) {
+static void pass_dims(MTLRenderPassDescriptor *pd, NSUInteger nc, NSUInteger *w, NSUInteger *h) {
     *w = *h = 0;
     for (NSUInteger i = 0; i < nc + 2; i++) {
         MTLRenderPassAttachmentDescriptor *a = i < nc ? pd.colorAttachments[i] : i == nc ? pd.depthAttachment : pd.stencilAttachment;
@@ -4918,7 +5223,7 @@ static pg_pass *pg_new(int kind, int nslot) {
     g_pg_used += nslot;
     return p;
 }
-static void pg_render(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
+static void pg_render(MTLRenderPassDescriptor *pd, NSUInteger nc) {
     (void)pd; (void)nc;
     return;
 #if 0
@@ -5157,9 +5462,7 @@ void mtl_window_tex_clear(const void *tex) {
     }
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [g_q commandBuffer];
-        if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
-            [cb useResidencySet:g_res];
-        }
+        nvn_use_residency(cb, g_res);
         if (mt.usage & MTLTextureUsageRenderTarget) {
             MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
             rp.colorAttachments[0].texture = mt;
@@ -5243,7 +5546,7 @@ static void rt_mirror_add(const tex_t *t, id<MTLTexture> mt, NSUInteger level, N
     g_rtm[g_nrtm++] = (typeof(g_rtm[0])){*t, (void *)CFBridgingRetain(mt), (unsigned)level, (unsigned)slice, 1, att};
 }
 // Once the pass's layers are known: a layered or slice-merged pass (renderTargetArrayLength) draws into that many layers of each attachment from its attached slice on, all read back
-static void rt_mirror_layers(MTL4RenderPassDescriptor *pd) {
+static void rt_mirror_layers(MTLRenderPassDescriptor *pd) {
     for (int i = 0; i < g_nrtm; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[g_rtm[i].att];
         g_rtm[i].slice = (unsigned)c.slice; g_rtm[i].n = pd.renderTargetArrayLength > 1 ? (unsigned)pd.renderTargetArrayLength : 1; }
 }
@@ -5405,13 +5708,13 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
 // mode 1 (clear_only): a pass opened only to land pending clears, attaching only the attachments that have clears; mode 2: the lookahead proves this pass does not use depth-stencil, so depth is not attached.
 // clear_only: a pass opened only to land pending clears, attaching only the attachments that have clears - the other attachments are not touched by this pass, and attaching them costs a pointless load and store on TBDR
 // (Mac character select screen: the color-clear pass drags along a 400x225 depth load and store)
-static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only);
+static id rp_begin_ex(int clear_only);
 static NSUInteger g_rp_aw; static int g_rp_whole;
-static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw)
-static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only);
-static id<MTL4RenderCommandEncoder> rp_begin_ex(int clear_only) { AP_B; id<MTL4RenderCommandEncoder> e = rp_begin_ex_(clear_only); AP_E(1); return e; }
+static id rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw)
+static id rp_begin_ex_(int clear_only);
+static id rp_begin_ex(int clear_only) { AP_B; id e = rp_begin_ex_(clear_only); AP_E(1); return e; }
 static void bare_dims(NSUInteger *w, NSUInteger *h);
-static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
+static id rp_begin_ex_(int clear_only) {
     if (g_enc) return g_enc;
     memset(g_zskip_cand_ok, 0, sizeof g_zskip_cand_ok);
     g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_pass_swrite = g_pass_order = g_pass_late_res = 0; g_sm_pass = 0;
@@ -5422,7 +5725,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     if (rt_range_on()) { reg0 = g_reg_gen; ser0 = g_ser_gen; }
     if (rt_range_on()) dirty0=nvn_dirty_now();
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
+    MTLRenderPassDescriptor *pd = dm_rp_new();
     int any = 0;
     for (int i = 0; i < R.rt.n; i++) {
         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i])) continue;
@@ -5527,7 +5830,7 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
             if (!a.texture || (ds ? !cd && !cs : a.loadAction != MTLLoadActionClear)) continue;
             NSUInteger nl = g_rp_layered ? 1 : att_layers(a, ds ? &R.rt.dview : &R.rt.cview[i], ds ? R.rt.has_dview : R.rt.has_cview[i]);
             if (nl < 2 && mip_extent(a.texture.width, a.level) <= pw && mip_extent(a.texture.height, a.level) <= ph) continue;
-            MTL4RenderPassDescriptor *cp = [MTL4RenderPassDescriptor new];
+            MTLRenderPassDescriptor *cp = dm_rp_new();
             if (nl > 1) cp.renderTargetArrayLength = nl;
             if (!ds) { MTLRenderPassColorAttachmentDescriptor *c = cp.colorAttachments[0], *o = pd.colorAttachments[i];
                 c.texture = o.texture; c.level = o.level; c.slice = o.slice; c.depthPlane = o.depthPlane; c.clearColor = o.clearColor; c.loadAction = MTLLoadActionClear; c.storeAction = MTLStoreActionStore;
@@ -5617,9 +5920,9 @@ static id<MTL4RenderCommandEncoder> rp_begin_ex_(int clear_only) {
     }
     if (g_nrtm) rt_mirror_layers(pd);
     pg_render(pd, (NSUInteger)R.rt.n);
-    { void td_note(id pd, NSUInteger nc); td_note(pd, (NSUInteger)R.rt.n);
-      void ts_note(id pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n);
-      void ms_note(id pd, NSUInteger nc); ms_note(pd, (NSUInteger)R.rt.n); }
+    { void td_note(MTLRenderPassDescriptor *pd, NSUInteger nc); td_note(pd, (NSUInteger)R.rt.n);
+      void ts_note(MTLRenderPassDescriptor *pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n);
+      void ms_note(MTLRenderPassDescriptor *pd, NSUInteger nc); ms_note(pd, (NSUInteger)R.rt.n); }
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
     ser_gate();
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
@@ -5944,23 +6247,32 @@ void mtl_set_depth_zero(int on) {
 // The Metal 4 function descriptor of each function pipelines are built from (pso_build): MTL4Compiler takes a library, an entry name and the constant values a function was
 // specialized with, not an MTLFunction, so every function made from a library is noted here as it is made. A function with no note (the diagnostic fragment overrides
 // DM_NVN_HILITE and DM_NVN_MAGSCAN) keeps the MTLDevice path
+#if DM_HAVE_MTL4_SDK
 static os_unfair_lock g_fn4_lock = OS_UNFAIR_LOCK_INIT;
 static NSMapTable *g_fn4;   // id<MTLFunction> → MTL4FunctionDescriptor
-static id<MTLFunction> fn4_note(id<MTLFunction> f, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv) {
-    if (!f || !lib || !name) return f;
-    MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
-    MTL4FunctionDescriptor *d = ld;
-    if (cv) { MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; d = sd; }
-    os_unfair_lock_lock(&g_fn4_lock);
-    if (!g_fn4) g_fn4 = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];   // by identity: a function made again from the same library and name (other constants: bf_fn) is another function
-    [g_fn4 setObject:d forKey:f];
-    os_unfair_lock_unlock(&g_fn4_lock);
-    return f;
-}
-static MTL4FunctionDescriptor *fn4_of(id<MTLFunction> f) {
+static MTL4FunctionDescriptor *fn4_of(id<MTLFunction> f) API_AVAILABLE(ios(26.0), macos(26.0)) {
     if (!f) return nil;
     os_unfair_lock_lock(&g_fn4_lock); MTL4FunctionDescriptor *d = [g_fn4 objectForKey:f]; os_unfair_lock_unlock(&g_fn4_lock);
     return d;
+}
+#endif
+static id<MTLFunction> fn4_note(id<MTLFunction> f, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv) {
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && f && lib && name) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
+            MTL4FunctionDescriptor *d = ld;
+            if (cv) { MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; d = sd; }
+            os_unfair_lock_lock(&g_fn4_lock);
+            if (!g_fn4) g_fn4 = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];   // by identity: a function made again from the same library and name (other constants: bf_fn) is another function
+            [g_fn4 setObject:d forKey:f];
+            os_unfair_lock_unlock(&g_fn4_lock);
+        }
+    }
+#else
+    (void)lib; (void)name; (void)cv;
+#endif
+    return f;
 }
 // A function that declares function constants, specialized with cv (an empty set keeps every default). On the Metal 4 path the pipeline's descriptor specializes it (fn4_note
 // records cv, and MTL4Compiler compiles it with the pipeline), so the MTLFunction stays unspecialized: its reflection and argument encoders are the same. MTLLibrary's
@@ -5996,12 +6308,17 @@ static id<MTLFunction> fn_dev(id<MTLFunction> f) {
     // Only callers of this function wait for its compilation; the map lock never covers a library/compiler call.
     @synchronized(dev) {
         if (dev->fn) return dev->fn;
-        MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fn4_of(f); MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)sd.functionDescriptor;
-        id<MTLLibrary> lib = ld.library; NSString *name = ld.name; MTLFunctionConstantValues *cv = sd.constantValues;
-        if (!lib || !name || !cv) return f;   // fn_spec notes all three
-        NSError *e = nil; dev->fn = fn_lib_spec(lib, name, cv, &e);
-        if (!dev->fn) { MLOG("[RED] function %s: specializing its function constants for an MTLDevice pipeline failed: %s", f.name.UTF8String, e.localizedDescription.UTF8String); return f; }
-        return dev->fn;
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fn4_of(f); MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)sd.functionDescriptor;
+            id<MTLLibrary> lib = ld.library; NSString *name = ld.name; MTLFunctionConstantValues *cv = sd.constantValues;
+            if (!lib || !name || !cv) return f;   // fn_spec notes all three
+            NSError *e = nil; dev->fn = fn_lib_spec(lib, name, cv, &e);
+            if (!dev->fn) { MLOG("[RED] function %s: specializing its function constants for an MTLDevice pipeline failed: %s", f.name.UTF8String, e.localizedDescription.UTF8String); return f; }
+            return dev->fn;
+        }
+#endif
+        return f;
     }
 }
 static id<MTLComputePipelineState> cps_new(id<MTLFunction> f, NSError **e);   // a compute shader's pipeline: from the archive bundled with the app, else built
@@ -6941,7 +7258,11 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.mipFilter = p.minf <= 1 ? MTLSamplerMipFilterNotMipmapped : (p.minf == 2 || p.minf == 3) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
     d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
-    d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
+    }
+#endif
     d.maxAnisotropy = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
     if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
@@ -6949,9 +7270,13 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     // with a nearest or no mip filter, so such samplers filter mips linearly: at the integer LODs reductions are used with that gives the same level, and a sampler without mips keeps to the base
     // level through the LOD clamp
     if (p.reduction == 1 || p.reduction == 2) {
-        d.reductionMode = p.reduction == 1 ? MTLSamplerReductionModeMinimum : MTLSamplerReductionModeMaximum;
-        if (d.mipFilter == MTLSamplerMipFilterNotMipmapped) { d.lodMinClamp = 0; d.lodMaxClamp = 0; }
-        d.mipFilter = MTLSamplerMipFilterLinear;
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            d.reductionMode = p.reduction == 1 ? MTLSamplerReductionModeMinimum : MTLSamplerReductionModeMaximum;
+            if (d.mipFilter == MTLSamplerMipFilterNotMipmapped) { d.lodMinClamp = 0; d.lodMaxClamp = 0; }
+            d.mipFilter = MTLSamplerMipFilterLinear;
+        }
+#endif
     }
     int bn, bw; float k[4]; const uint8_t wrap[3] = { p.ws, p.wt, p.wr }; int twin = nvn_border(p.border, wrap, p.reduction, &bn, &bw, k);   // border colours Metal lacks (nvn_border.h)
     d.borderColor = (MTLSamplerBorderColor)bn;
@@ -7207,7 +7532,7 @@ static uint64_t vbuf_unaligned(uint64_t addr, uint64_t size, uint64_t need, int 
     if (cpu) { if (size) memcpy((uint8_t *)ab.contents + off, (const uint8_t *)src.contents + mo, (size_t)size); }
     else {
         g_blit_alias = 1;
-        id<MTL4ComputeCommandEncoder> e = blit();   // lands deferred updates and orders all preceding GPU writes, including aliases
+        id e = blit();   // lands deferred updates and orders all preceding GPU writes, including aliases
         g_blit_alias = 1;
         enc_b_copy_buffer(e, src, mo, ab, off, size);
     }
@@ -7262,7 +7587,7 @@ static unsigned vs_streams(const nvn_refl *rf) {   // the streams the vertex sha
 }
 // Returns the first stream the vertex shader reads (rf) whose non-zero address is in no memory pool, or -1. Such a slot would keep the buffer an earlier draw bound
 // there, so the caller skips the draw, as for an index buffer in no pool; a stream with address 0 reads the zero buffer through the vertex descriptor (ZERO_ATTR)
-static int bind_vbufs(id<MTL4RenderCommandEncoder> en, const nvn_refl *rf) {
+static int bind_vbufs(id en, const nvn_refl *rf) {
     static struct { uint64_t addr, gpu, gen; } cache[16];
     uint64_t gen = atomic_load_explicit(&g_pool_gen, memory_order_acquire);
     unsigned used = vs_streams(rf); int bad = -1;
@@ -7317,7 +7642,7 @@ static void pull_layout_fill(pull_layout *Lp) {
     }
     *Lp = L;
 }
-static void pull_bind(id<MTL4RenderCommandEncoder> en) {
+static void pull_bind(id en) {
     pull_layout L; pull_layout_fill(&L);
     id<MTLBuffer> ab; size_t off = arena_alloc(sizeof L, &ab);
     memcpy((uint8_t *)ab.contents + off, &L, sizeof L);
@@ -7359,7 +7684,7 @@ static void order_draw(NvProg *pr, int merged) {   // merged: a merged (readable
     int w = g_enc && g_pass_order ? prog_swrites(pr) : 0;
     if (!w) return;
     if (!(w & 4) && !((g_pass_order & 2) && g_pass_late_res) && !merged) {
-        [g_enc barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:(w & 1 ? MTLStageVertex : 0) | (w & 2 ? MTLStageFragment : 0) visibilityOptions:resource_vis()];
+        enc_bar_encoder(g_enc, DM_STAGE_VERTEX, (w & 1 ? DM_STAGE_VERTEX : 0) | (w & 2 ? DM_STAGE_FRAGMENT : 0), nvn_res_vis());
         g_pass_order = 0; g_order_vbar++;
         static int once; if (!once++) MLOG("a shader write after a game barrier in a draw pass: a barrier from the vertex stage in the pass (first case pass %llu)", g_stat_pass);
         PD("M %llu a shader write after an ordering barrier; barrier from the vertex stage in the pass", g_stat_pass);
@@ -7566,7 +7891,10 @@ static MTLVertexFormat vfmt_for_ct(MTLVertexFormat f, int ct, int nvn_fmt) {
             { MTLVertexFormatUChar3Normalized, 2 }, { MTLVertexFormatChar3Normalized, 2 }, { MTLVertexFormatUChar4Normalized, 3 }, { MTLVertexFormatChar4Normalized, 3 }, { MTLVertexFormatUChar4Normalized_BGRA, 3 },
             { MTLVertexFormatUShortNormalized, 4 }, { MTLVertexFormatShortNormalized, 4 }, { MTLVertexFormatHalf, 4 }, { MTLVertexFormatUShort2Normalized, 5 }, { MTLVertexFormatShort2Normalized, 5 }, { MTLVertexFormatHalf2, 5 },
             { MTLVertexFormatUShort3Normalized, 6 }, { MTLVertexFormatShort3Normalized, 6 }, { MTLVertexFormatHalf3, 6 }, { MTLVertexFormatUShort4Normalized, 7 }, { MTLVertexFormatShort4Normalized, 7 }, { MTLVertexFormatHalf4, 7 },
-            { MTLVertexFormatUInt1010102Normalized, 8 }, { MTLVertexFormatInt1010102Normalized, 8 }, { MTLVertexFormatFloatRG11B10, 8 },
+            { MTLVertexFormatUInt1010102Normalized, 8 }, { MTLVertexFormatInt1010102Normalized, 8 },
+#if defined(__IPHONE_17_0) || defined(__MAC_14_0)
+            { MTLVertexFormatFloatRG11B10, 8 },
+#endif
         };
         for (unsigned i = 0; i < sizeof P / sizeof *P; i++) if (P[i].f == f) {
             RED_ONCE(91, "vertex attribute format %#x feeds a %s input: Metal does not allow it and the conversion slots are full; the raw bytes are read with the integer format of the same layout (the bit pattern differs from Maxwell's converted one)", nvn_fmt, ct == NVN_CT_UINT ? "uint" : "int");
@@ -7814,7 +8142,7 @@ static void vc_stat(void) {   // every 3600 submissions
 }
 // Per submission, one conversion per (range, format, layout): KTGL draws the same mesh several times a frame (depth, shadow, G-buffer)
 static struct { uint64_t addr, size, serial, v0, nv, nt; uint32_t fmt, off, stride; uint64_t gpu; } g_vconv[64]; static int g_vconv_next;
-static void vconv_bind(id<MTL4RenderCommandEncoder> en, NvShader *vs, int tf, const p_draw *dw, const p_draw_idx *di) {   // tf: a transform feedback capture (no shadow inputs)
+static void vconv_bind(id en, NvShader *vs, int tf, const p_draw *dw, const p_draw_idx *di) {   // tf: a transform feedback capture (no shadow inputs)
     const nvn_refl *rf = &vs->rf; int slot = VCONV_SLOT0, vc = vc_on(), rk = -1, on = vin_on(vs, NULL, tf); int64_t rlo = 0, rhi = 0;   // rk: the draw's vertex range is known (-1 = not looked up yet)
     vc_stat();
     for (int v = 0; v < rf->nv && slot < VCONV_SLOT0 + VCONV_MAX; v++) {
@@ -7865,7 +8193,11 @@ static MTLVertexFormat vfmt(int f) {
         case 0x25: return MTLVertexFormatUChar4Normalized; case 0x26: return MTLVertexFormatChar4Normalized; case 0x27: return MTLVertexFormatUChar4; case 0x28: return MTLVertexFormatChar4;
         case 0x29: return MTLVertexFormatHalf4; case 0x2A: return MTLVertexFormatUShort4Normalized; case 0x2B: return MTLVertexFormatShort4Normalized; case 0x2C: return MTLVertexFormatUShort4;
         case 0x2D: return MTLVertexFormatShort4; case 0x2E: return MTLVertexFormatFloat4; case 0x2F: return MTLVertexFormatUInt4; case 0x30: return MTLVertexFormatInt4;
-        case 0x3D: return MTLVertexFormatUInt1010102Normalized; case 0x69: return MTLVertexFormatInt1010102Normalized; case 0x3F: return MTLVertexFormatFloatRG11B10; case 0x9A: return MTLVertexFormatUChar4Normalized_BGRA;
+        case 0x3D: return MTLVertexFormatUInt1010102Normalized; case 0x69: return MTLVertexFormatInt1010102Normalized;
+#if defined(__IPHONE_17_0) || defined(__MAC_14_0)
+        case 0x3F: return MTLVertexFormatFloatRG11B10;
+#endif
+        case 0x9A: return MTLVertexFormatUChar4Normalized_BGRA;
     }
     int ib, is, in = vconv_i2f(f, &ib, &is);   // integers read as floats: the integer format of the same layout (the pipeline reads vconv_bind's conversion)
     if (in) {
@@ -8014,14 +8346,14 @@ static id<MTLFunction> at_fn(NvShader *fs, id<MTLFunction> base) {   // the side
 }
 // The function and reference (dmsh_alpha.py dm_alpha_state) at fragment buffer DMSH_ALPHA_BUFFER: a copy in the frame arena per value and pass, since the pass's earlier draws
 // still read the one before
-static void at_bind(id<MTLCommandEncoder> en) {
+static void at_bind(id en) {
     static uint64_t gpu, pass; static uint32_t last[2];
     uint32_t v[2] = {S.color.alpha_func, 0}; memcpy(&v[1], &S.alpha_ref, 4);
     if (!gpu || pass != g_pass.serial || memcmp(v, last, sizeof v)) {
         __strong id<MTLBuffer> b; size_t off = arena_alloc(sizeof v, &b); memcpy((uint8_t *)b.contents + off, v, sizeof v);
         gpu = b.gpuAddress + off; pass = g_pass.serial; memcpy(last, v, sizeof v);
     }
-    enc_r_args((id<MTL4RenderCommandEncoder>)en, MTLRenderStageFragment, gpu, DMSH_ALPHA_BUFFER);
+    enc_r_args(en, MTLRenderStageFragment, gpu, DMSH_ALPHA_BUFFER);
 }
 // NVN's logic operations (ColorStateSetLogicOp: the bits a pixel shader writes combined with the target's, in place of blending; integer and normalized targets, as in OpenGL and Vulkan): Metal has none.
 // A pipeline drawn with an operation other than COPY takes its entry point (for fn, or fn_u / fn_m for unsigned integer targets) from the shader's side library <key>_bx instead
@@ -8104,7 +8436,7 @@ static void uint_chan_masks(MTLPixelFormat f, uint32_t m[4]) {   // the bits eac
     if (f == MTLPixelFormatRGB10A2Uint) { m[0] = m[1] = m[2] = 0x3ffu; m[3] = 3u; }
 }
 // The operation and the channel masks (dmsh_logic.py dm_logic_state) at fragment buffer DMSH_LOGIC_BUFFER: a copy in the frame arena per value and pass, as at_bind
-static void lo_bind(id<MTLCommandEncoder> en) {
+static void lo_bind(id en) {
     static uint64_t gpu, pass; static uint32_t last[36];
     uint32_t v[36] = {S.color.logic_op};
     for (int i = 0; i < 8; i++) if (g_pass.cfmt[i]) {   // a target with neither keeps masks of zero: its float output passes through (dmsh_logic.py dm_logic_norm)
@@ -8115,7 +8447,7 @@ static void lo_bind(id<MTLCommandEncoder> en) {
         __strong id<MTLBuffer> b; size_t off = arena_alloc(sizeof v, &b); memcpy((uint8_t *)b.contents + off, v, sizeof v);
         gpu = b.gpuAddress + off; pass = g_pass.serial; memcpy(last, v, sizeof v);
     }
-    enc_r_args((id<MTL4RenderCommandEncoder>)en, MTLRenderStageFragment, gpu, DMSH_LOGIC_BUFFER);
+    enc_r_args(en, MTLRenderStageFragment, gpu, DMSH_LOGIC_BUFFER);
 }
 #define PSO_WHOLE @"built whole"   // pso_desc's label for pso_build_ex: no base, see there
 static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> fsfn, int merged) {
@@ -8253,28 +8585,33 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
 // app (DM_PSO_BUNDLE, pso_bundle_open). newArchiveWithURL maps a file on the Mac's internal disk (clean pages, not in the footprint) and reads one on an external drive into memory, whole and for the
 // whole run (Kirby Star Allies: 1.13 GB), and it offers no choice: docs/reference/memory.md
 static int pso4_on(void) {
+    if (g_mtl3 || !DM_HAVE_MTL4_SDK) return 0;
     static int v = -1;
     if (v < 0) {
-        const char *e = getenv("DM_PSO_MTL4");
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            const char *e = getenv("DM_PSO_MTL4");
 #if TARGET_OS_IPHONE
-        v = e ? !strcmp(e, "1") : DM_GAME_PSO_MTL4;   // the profile's pso_mtl4
-        if (!v) MLOG("render pipelines through the MTLDevice (iOS: DM_PSO_MTL4=1 or the profile key pso_mtl4 on turns on the Metal 4 bases, the pipeline archive and the hybrid pipelines)");
+            v = e ? !strcmp(e, "1") : DM_GAME_PSO_MTL4;   // the profile's pso_mtl4
+            if (!v) MLOG("render pipelines through the MTLDevice (iOS: DM_PSO_MTL4=1 or the profile key pso_mtl4 on turns on the Metal 4 bases, the pipeline archive and the hybrid pipelines)");
 #else
-        v = !(e && !strcmp(e, "0"));
-        if (!v) MLOG("DM_PSO_MTL4=0: render pipelines are built through the MTLDevice (no bases, no pipeline archive)");
+            v = !(e && !strcmp(e, "0"));
+            if (!v) MLOG("DM_PSO_MTL4=0: render pipelines are built through the MTLDevice (no bases, no pipeline archive)");
 #endif
-        // Metal cannot capture pipelines made from bases ("Capturing Render pipeline specialization is not supported"), and its Metal 4 → 3 conversion for the capture layer
-        // crashes on the archives: a run that may capture GPU frames (DM_GPU_CAPTURE, MTL_CAPTURE_ENABLED) builds its pipelines through the MTLDevice
-        if (v && (getenv("DM_GPU_CAPTURE") || getenv("MTL_CAPTURE_ENABLED"))) { v = 0; MLOG("render pipelines through the MTLDevice in a run that may capture GPU frames (DM_GPU_CAPTURE / MTL_CAPTURE_ENABLED)"); }
+            // Metal cannot capture pipelines made from bases ("Capturing Render pipeline specialization is not supported"), and its Metal 4 → 3 conversion for the capture layer
+            // crashes on the archives: a run that may capture GPU frames (DM_GPU_CAPTURE, MTL_CAPTURE_ENABLED) builds its pipelines through the MTLDevice
+            if (v && (getenv("DM_GPU_CAPTURE") || getenv("MTL_CAPTURE_ENABLED"))) { v = 0; MLOG("render pipelines through the MTLDevice in a run that may capture GPU frames (DM_GPU_CAPTURE / MTL_CAPTURE_ENABLED)"); }
+        } else {
+            v = 0;
+        }
     }
     return v;
 }
 // g_comp4: the compiler of what the archive does not capture (specializations, and every compile without an archive folder); compiles the archive captures go through the current
 // flush period's own compiler (ArchEpoch)
-static id<MTL4Compiler> g_comp4;
+static id g_comp4;
 // g_arch4: the files that may hold bases with a vertex layout, g_arch4p: the files that hold none (p<seq>.mtl4a: the prebuild's, and any flush whose bases all read their vertices
 // themselves). A base with a layout is looked up in g_arch4 alone: each file a lookup misses in costs about 0.06 ms, and a cold start's misses were for such bases, in the 13 prebuilt files
-static NSArray<id<MTL4Archive>> *g_arch4, *g_arch4p; static NSString *g_arch_dir; static int g_arch_seq;
+static NSArray *g_arch4, *g_arch4p; static NSString *g_arch_dir; static int g_arch_seq;
 // Compaction: every start writes a file or more (each flush captures only what is new), Breath of the Wild 5-7 per start, and each file a base is not in costs a lookup about 0.06 ms.
 // With more than PSO_ARCH_COMPACT files of bases with a vertex layout, the bases the prewarm takes from them are captured again from the original shader functions, so the flush
 // after the prewarm writes them into one file, or one per ARCH_PERIOD_MAX of them; once every period that may hold them is written, the old files are removed (open archives stay
@@ -8309,7 +8646,7 @@ static dispatch_queue_t g_arch_q; static _Atomic int g_arch_new, g_arch_new_vd, 
 // pipeline found in the files. The flush used to hold a lock against every such compile instead, and one compile that did not return (Super Mario Odyssey's alRenderMaterialUber
 // with the front end at -O2: 33.7 minutes until Metal gave up, GitHub issue #294) held the flush, and the flush every compile and draw that came after it. Now such a compile
 // holds back the file of its own period and nothing else
-@interface ArchEpoch : NSObject { @public id<MTL4Compiler> comp; id<MTL4PipelineDataSetSerializer> ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed; int compacting; } @end
+@interface ArchEpoch : NSObject { @public id comp; id ser; dispatch_group_t busy; _Atomic int active, n, vd, cs, ms, failed; int compacting; } @end
 // n: pipelines captured; vd, cs, ms: those of them that are bases with a vertex layout, compute pipelines, native mesh pipelines; failed: a capture in it failed (arch_cap_failed); compacting: it may hold
 // recaptured bases (arch_flush)
 @implementation ArchEpoch @end
@@ -8334,7 +8671,7 @@ static NSString *pso_user_path(void);
 // what it lacks: a draw, the prewarm and the prebuild compile a base, and the serializer captures it, only after the bundle missed (it holds no base with a vertex layout). A system
 // that cannot open it (one older than the archive's minimum, or an OS update that changed the GPU compiler) or a GPU it was not built for gets an info line, and the device builds
 // the bases itself as before (the on-device prebuild is the fallback)
-static id<MTL4Archive> g_arch_bundle; static NSString *g_bundle_dir;
+static id g_arch_bundle; static NSString *g_bundle_dir;
 // Metal's loader crashes on malformed containers rather than returning an error. Check the GPU image's load commands and referenced file ranges, including every slice of a
 // universal archive, before giving it to Metal. This checks the container, not the compiler's private payload: Metal still decides whether this system can use its binaries.
 static int arch_macho_ok(int fd, uint64_t off, uint64_t size) {
@@ -8396,24 +8733,30 @@ static int arch_file_ok(NSString *path) {
     struct stat st; int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && arch_container_ok(fd, (uint64_t)st.st_size);
     close(fd); return ok;
 }
-static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp) {
-    const char *e = getenv("DM_PSO_BUNDLE");
-    if (!e || !*e || !strcmp(e, "off")) return;
-    NSString *dir = @(e), *gpu = [(id)g_dev respondsToSelector:@selector(architecture)] ? g_dev.architecture.name : nil;
-    NSString *p = gpu ? [dir stringByAppendingPathComponent:[gpu stringByAppendingPathExtension:@"mtl4a"]] : nil;
-    if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p]) {
-        NSArray<NSString *> *have = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
-        MLOG("pipeline archive bundled with the app: none for this GPU (%s; %s has %s): the bases are built on the device", gpu ? gpu.UTF8String : "architecture unknown", e,
-             have.count ? [have componentsJoinedByString:@", "].UTF8String : "none");
-        return;
+static void pso_bundle_open(NSMutableArray *archp) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        const char *e = getenv("DM_PSO_BUNDLE");
+        if (!e || !*e || !strcmp(e, "off")) return;
+        NSString *dir = @(e), *gpu = [(id)g_dev respondsToSelector:@selector(architecture)] ? g_dev.architecture.name : nil;
+        NSString *p = gpu ? [dir stringByAppendingPathComponent:[gpu stringByAppendingPathExtension:@"mtl4a"]] : nil;
+        if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p]) {
+            NSArray<NSString *> *have = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
+            MLOG("pipeline archive bundled with the app: none for this GPU (%s; %s has %s): the bases are built on the device", gpu ? gpu.UTF8String : "architecture unknown", e,
+                 have.count ? [have componentsJoinedByString:@", "].UTF8String : "none");
+            return;
+        }
+        uint64_t t0 = bp_now(); NSError *ae = nil;
+        if (!arch_file_ok(p)) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
+        id<MTL4Archive> a = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:p] error:&ae];
+        if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
+                       p.UTF8String, ae.localizedDescription.UTF8String); return; }
+        g_arch_bundle = a; g_bundle_dir = dir; [archp addObject:a];
+        MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
     }
-    uint64_t t0 = bp_now(); NSError *ae = nil;
-    if (!arch_file_ok(p)) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
-    id<MTL4Archive> a = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:p] error:&ae];
-    if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
-                   p.UTF8String, ae.localizedDescription.UTF8String); return; }
-    g_arch_bundle = a; g_bundle_dir = dir; [archp addObject:a];
-    MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
+#else
+    (void)archp;
+#endif
 }
 // gpuarchiver-* folders are Metal's private compiler state. On the Mac their parent is shared by every program: a directory appearing during our capture or flush may belong
 // to another compiler, and serialization success does not end its lifetime. Only our output archives are ours to remove. iOS can reclaim previous runs' app-private folders
@@ -8428,15 +8771,26 @@ static NSSet<NSString *> *ga_list(void) {
     return [NSSet setWithArray:[a filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'gpuarchiver-'"]] ?: @[]];
 }
 static ArchEpoch *ep_new(void) {   // a flush period: its compiler and serializer, nil when Metal makes none
-    MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new]; sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
-    ArchEpoch *ep = [ArchEpoch new]; ep->ser = [g_dev newPipelineDataSetSerializerWithDescriptor:sd];
-    if (!ep->ser) return nil;
-    MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new]; cd.pipelineDataSetSerializer = ep->ser;
-    ep->comp = [g_dev newCompilerWithDescriptor:cd error:nil];
-    if (!ep->comp) return nil;
-    ep->busy = dispatch_group_create();
-    return ep;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new]; sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+        ArchEpoch *ep = [ArchEpoch new]; ep->ser = [g_dev newPipelineDataSetSerializerWithDescriptor:sd];
+        if (!ep->ser) return nil;
+        MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new]; cd.pipelineDataSetSerializer = ep->ser;
+        ep->comp = [g_dev newCompilerWithDescriptor:cd error:nil];
+        if (!ep->comp) return nil;
+        ep->busy = dispatch_group_create();
+        return ep;
+    }
+#endif
+    return nil;
 }
+enum { ARCH_PERIOD_MAX = 2000 };
+static int g_arch_period_max = ARCH_PERIOD_MAX;
+static _Atomic int g_arch_cap_off;   // capturing failed in a period that held nothing yet: the store was not full, so no more captures this run (arch_cap_failed)
+static int arch_capturing(void) { return DM_HAVE_MTL4_SDK && g_arch_cap && !atomic_load_explicit(&g_arch_cap_off, memory_order_relaxed); }
+static void arch_flush_from(ArchEpoch *only);
+#if DM_HAVE_MTL4_SDK
 static ArchEpoch *ep_enter(void) {   // the current period, joined: a flush hands it to arch_write only once every compile that joined it has left
     os_unfair_lock_lock(&g_ep_lock);
     ArchEpoch *ep = g_ep; atomic_fetch_add(&ep->active, 1); dispatch_group_enter(ep->busy);
@@ -8444,16 +8798,6 @@ static ArchEpoch *ep_enter(void) {   // the current period, joined: a flush hand
     return ep;
 }
 static void ep_leave(ArchEpoch *ep) { atomic_fetch_sub(&ep->active, 1); dispatch_group_leave(ep->busy); }
-// A flush period's size. Metal keeps each serializer's state in an LMDB environment of fixed map size (10 MB, in its own com.apple.gpuarchiver/gpuarchiver-* folder under the
-// user cache folder, PersistentState), and once that is full every compile through the period's compiler fails ("cannot commit transaction …: MDB_MAP_FULL", "cannot write
-// 'UNITSMAPPINGS' database"), not only its capture. Periods of 3,508 bases were written whole; Ocarina of Time's compacting prewarm of a 40,000-row list, whose flushes waited
-// for the prewarm's end, put 8,693 bases into one and filled it, and 1,502 pipelines failed to build (GitHub PR #1735). So the ARCH_PERIOD_MAX-th capture of a period
-// hands it over (arch_flush_from), compaction or not, and each period gets a fresh environment. g_arch_period_max: the tests lower it
-enum { ARCH_PERIOD_MAX = 2000 };
-static int g_arch_period_max = ARCH_PERIOD_MAX;
-static _Atomic int g_arch_cap_off;   // capturing failed in a period that held nothing yet: the store was not full, so no more captures this run (arch_cap_failed)
-static int arch_capturing(void) { return g_arch_cap && !atomic_load_explicit(&g_arch_cap_off, memory_order_relaxed); }
-static void arch_flush_from(ArchEpoch *only);
 // The capture refused a pipeline the plain compiler built. The archive is a cache and never a condition of drawing: the pipeline is used all the same. A period that has captured
 // pipelines is taken as full and handed over, so the next captures go into a fresh environment (once per period: compiles under way in it fail too); a failure in a period that
 // has captured nothing is not the store's size, and the run captures no more
@@ -8468,32 +8812,32 @@ static void arch_cap_failed(ArchEpoch *ep, NSError *ce, const char *what) {
 // A compile the archive captures, in the current flush period, counted there when it built (d: a base, or a native mesh pipeline (mtk_build); vd: the base has a vertex layout; *captured: it is in the period). No task options: a
 // captured base never imports archive entries (see the compaction crash below). One the capture refuses is built by the plain compiler (arch_cap_failed); a pipeline both refuse
 // returns the plain compiler's error, or the capture's when it gave none
-static id<MTLRenderPipelineState> arch_capture(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) {
+static id<MTLRenderPipelineState> arch_capture(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) API_AVAILABLE(ios(26.0), macos(26.0)) {
     if (captured) *captured = 0;
-    if (!arch_capturing()) return [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
+    if (!arch_capturing()) return [(id<MTL4Compiler>)g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
     ArchEpoch *ep = ep_enter(); NSError *ce = nil;
-    id<MTLRenderPipelineState> ps = [ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
+    id<MTLRenderPipelineState> ps = [(id<MTL4Compiler>)ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
     int full = 0;
     if (ps) { atomic_fetch_add(&g_arch_new, 1); if (vd) { atomic_fetch_add(&ep->vd, 1); atomic_fetch_add(&g_arch_new_vd, 1); }
               if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) atomic_fetch_add(&ep->ms, 1);
               full = atomic_fetch_add(&ep->n, 1) + 1 == g_arch_period_max; }
     ep_leave(ep);
     if (ps) { if (captured) *captured = 1; if (full) arch_flush_from(ep); return ps; }
-    ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
+    ps = [(id<MTL4Compiler>)g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
     if (ps) arch_cap_failed(ep, ce, "render"); else if (e && !*e) *e = ce;
     return ps;
 }
 // The same for a compute pipeline (cps_new). It counts as a base with a vertex layout does: its file is a plain one, never a p<seq> file, so its lookups skip the prebuild's files
-static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) {
+static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) API_AVAILABLE(ios(26.0), macos(26.0)) {
     if (captured) *captured = 0;
-    if (!arch_capturing()) return [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
+    if (!arch_capturing()) return [(id<MTL4Compiler>)g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
     ArchEpoch *ep = ep_enter(); NSError *ce = nil;
-    id<MTLComputePipelineState> ps = [ep->comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
+    id<MTLComputePipelineState> ps = [(id<MTL4Compiler>)ep->comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
     int full = 0;
     if (ps) { atomic_fetch_add(&g_arch_new, 1); atomic_fetch_add(&ep->cs, 1); full = atomic_fetch_add(&ep->n, 1) + 1 == g_arch_period_max; }
     ep_leave(ep);
     if (ps) { if (captured) *captured = 1; if (full) arch_flush_from(ep); return ps; }
-    ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
+    ps = [(id<MTL4Compiler>)g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
     if (ps) arch_cap_failed(ep, ce, "compute"); else if (e && !*e) *e = ce;
     return ps;
 }
@@ -8508,49 +8852,55 @@ static id arch_read_mapped(id self, SEL cmd, NSString *path, NSUInteger options,
 static Method arch_read_method(void) { return class_getInstanceMethod([NSData class], sel_registerName("initWithContentsOfFile:options:maxLength:error:")); }
 static void arch_open_begin(void) { Method m = arch_read_method(); if (m) g_ns_read = (ns_read_fn)method_setImplementation(m, (IMP)arch_read_mapped); }
 static void arch_open_end(void) { Method m = arch_read_method(); if (m && g_ns_read) method_setImplementation(m, (IMP)g_ns_read); }
+#endif
 static void pso4_init(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
-        const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
-        g_arch_dir = e && !strcmp(e, "off") ? nil : e && *e ? @(e) : user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
-        NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
-        arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
-        pso_bundle_open(archp);   // first: it holds every pair's base
-        if (g_arch_dir) {
-            g_arch_q = dispatch_queue_create("dm.nvn.pso-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
-            g_arch_pending = dispatch_group_create();
+#if DM_HAVE_MTL4_SDK
+        if (!pso4_on()) return;
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            if (![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
+            const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
+            g_arch_dir = e && !strcmp(e, "off") ? nil : e && *e ? @(e) : user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
+            NSMutableArray *arch = [NSMutableArray array], *archp = [NSMutableArray array];
+            arch_open_begin();   // every archive opened from here to arch_open_end is mapped: the bundled one and the device's
+            pso_bundle_open(archp);   // first: it holds every pair's base
+            if (g_arch_dir) {
+                g_arch_q = dispatch_queue_create("dm.nvn.pso-archive", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+                g_arch_pending = dispatch_group_create();
 #if TARGET_OS_IPHONE
-            NSSet<NSString *> *old = ga_list();   // listed before any capture, so this run's own folder is never among them
-            if (old.count) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                int n = 0; for (NSString *name in old) n += [NSFileManager.defaultManager removeItemAtPath:[ga_dir() stringByAppendingPathComponent:name] error:nil];
-                MLOG("pipeline archive: %d of Metal's build folders left by earlier runs removed", n);
-            });
+                NSSet<NSString *> *old = ga_list();   // listed before any capture, so this run's own folder is never among them
+                if (old.count) dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                    int n = 0; for (NSString *name in old) n += [NSFileManager.defaultManager removeItemAtPath:[ga_dir() stringByAppendingPathComponent:name] error:nil];
+                    MLOG("pipeline archive: %d of Metal's build folders left by earlier runs removed", n);
+                });
 #endif
-            uint64_t t0 = bp_now(); unsigned long long bytes = 0;
-            NSMutableArray<NSString *> *runf = [NSMutableArray array];
-            NSArray<NSString *> *names = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch_dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]]
-                                          sortedArrayUsingSelector:@selector(compare:)];
-            for (NSString *n in names.reverseObjectEnumerator) {   // newest first
-                NSString *p = [g_arch_dir stringByAppendingPathComponent:n]; NSError *ae = nil;
-                id<MTL4Archive> a = arch_file_ok(p) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:p] error:&ae] : nil;
-                int pf = [n hasPrefix:@"p"];
-                if (a) { [pf ? archp : arch addObject:a]; if (!pf) [runf addObject:p]; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize]; }
-                else MLOG("[RED] pipeline archive file %s not usable (%s): its bases are built again", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive");
-                g_arch_seq = MAX(g_arch_seq, [n substringFromIndex:pf].intValue + 1);
+                uint64_t t0 = bp_now(); unsigned long long bytes = 0;
+                NSMutableArray<NSString *> *runf = [NSMutableArray array];
+                NSArray<NSString *> *names = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch_dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]]
+                                              sortedArrayUsingSelector:@selector(compare:)];
+                for (NSString *n in names.reverseObjectEnumerator) {   // newest first
+                    NSString *p = [g_arch_dir stringByAppendingPathComponent:n]; NSError *ae = nil;
+                    id<MTL4Archive> a = arch_file_ok(p) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:p] error:&ae] : nil;
+                    int pf = [n hasPrefix:@"p"];
+                    if (a) { [pf ? archp : arch addObject:a]; if (!pf) [runf addObject:p]; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize]; }
+                    else MLOG("[RED] pipeline archive file %s not usable (%s): its bases are built again", p.UTF8String, ae ? ae.localizedDescription.UTF8String : "not a pipeline archive");
+                    g_arch_seq = MAX(g_arch_seq, [n substringFromIndex:pf].intValue + 1);
+                }
+                if (runf.count > PSO_ARCH_COMPACT && arch_compact_allowed()) { g_compact_enabled = 1; g_compact_files = runf; }
+                MLOG("pipeline archive %s: %lu files (%lu of bases without a vertex layout), %.1f MB, opened in %.1f ms", g_arch_dir.UTF8String, (unsigned long)(arch.count + archp.count - (g_arch_bundle != nil)),
+                     (unsigned long)archp.count - (g_arch_bundle != nil), bytes / 1048576.0, (bp_now() - t0) / 1e6);
             }
-            if (runf.count > PSO_ARCH_COMPACT && arch_compact_allowed()) { g_compact_enabled = 1; g_compact_files = runf; }
-            MLOG("pipeline archive %s: %lu files (%lu of bases without a vertex layout), %.1f MB, opened in %.1f ms", g_arch_dir.UTF8String, (unsigned long)(arch.count + archp.count - (g_arch_bundle != nil)),
-                 (unsigned long)archp.count - (g_arch_bundle != nil), bytes / 1048576.0, (bp_now() - t0) / 1e6);
+            arch_open_end();
+            g_arch4 = arch; g_arch4p = archp;
+            NSError *ce = nil; g_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&ce];
+            if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String);
+            else if (g_arch_dir) {
+                g_ep = ep_new(); g_arch_cap = g_ep != nil;
+                if (!g_ep) MLOG("[RED] pipeline archive: Metal made no pipeline serializer: nothing is captured into %s", g_arch_dir.UTF8String);
+            }
         }
-        arch_open_end();
-        g_arch4 = arch; g_arch4p = archp;
-        NSError *ce = nil; g_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&ce];
-        if (!g_comp4) MLOG("[RED] no Metal 4 compiler (%s): render pipelines are built through the MTLDevice", ce.localizedDescription.UTF8String);
-        else if (g_arch_dir) {
-            g_ep = ep_new(); g_arch_cap = g_ep != nil;
-            if (!g_ep) MLOG("[RED] pipeline archive: Metal made no pipeline serializer: nothing is captured into %s", g_arch_dir.UTF8String);
-        }
+#endif
     });
 }
 static int pso4_compiler(void) { pso4_init(); return g_comp4 != nil; }   // render pipelines go through the Metal 4 compiler (fn_spec)
@@ -8573,39 +8923,54 @@ static dispatch_queue_t arch_harvest_q(void) {   // one capture at a time, at ut
 }
 // d into the flush period, in the background: a compute pipeline (cps_new) or a native mesh pipeline (mtk_build), which the MTLDevice built for its first use; compact: a
 // compaction's capture of a pipeline the prewarm took from an old file (as pso_build's bases)
-static void arch_harvest(MTL4PipelineDescriptor *d, int compact) {
+static void arch_harvest(id d, int compact) {
     if (!d) return;
-    if (!arch_capturing()) { if (compact) g_compact_bad = 1; return; }
-    dispatch_async(arch_harvest_q(), ^{ @autoreleasepool {
-        NSError *ce = nil; int cap = 0, compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
-        id ps = compute ? (id)arch_capture_cs((MTL4ComputePipelineDescriptor *)d, &ce, &cap) : (id)arch_capture(d, &ce, 0, &cap);
-        if (cap) { if (compact) g_compacted++; arch_note_new(); }
-        else if (compact) g_compact_bad = 1;
-        if (!ps) {
-            MTL4FunctionDescriptor *fd = compute ? ((MTL4ComputePipelineDescriptor *)d).computeFunctionDescriptor : ((MTL4MeshRenderPipelineDescriptor *)d).meshFunctionDescriptor;
-            if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) fd = ((MTL4SpecializedFunctionDescriptor *)fd).functionDescriptor;
-            MLOG("[RED] %s pipeline %s: the Metal 4 compiler refused it (%s): not kept in the pipeline archive", compute ? "compute" : "task / mesh",
-                 [fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? ((MTL4LibraryFunctionDescriptor *)fd).name.UTF8String : "(unnamed)", ce ? ce.localizedDescription.UTF8String : "no error given");
-        }
-    } });
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!arch_capturing()) { if (compact) g_compact_bad = 1; return; }
+        dispatch_async(arch_harvest_q(), ^{ @autoreleasepool {
+            MTL4PipelineDescriptor *pd = (MTL4PipelineDescriptor *)d;
+            NSError *ce = nil; int cap = 0, compute = [pd isKindOfClass:MTL4ComputePipelineDescriptor.class];
+            id ps = compute ? (id)arch_capture_cs((MTL4ComputePipelineDescriptor *)pd, &ce, &cap) : (id)arch_capture(pd, &ce, 0, &cap);
+            if (cap) { if (compact) g_compacted++; arch_note_new(); }
+            else if (compact) g_compact_bad = 1;
+            if (!ps) {
+                MTL4FunctionDescriptor *fd = compute ? ((MTL4ComputePipelineDescriptor *)pd).computeFunctionDescriptor : ((MTL4MeshRenderPipelineDescriptor *)pd).meshFunctionDescriptor;
+                if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) fd = ((MTL4SpecializedFunctionDescriptor *)fd).functionDescriptor;
+                MLOG("[RED] %s pipeline %s: the Metal 4 compiler refused it (%s): not kept in the pipeline archive", compute ? "compute" : "task / mesh",
+                     [fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? ((MTL4LibraryFunctionDescriptor *)fd).name.UTF8String : "(unnamed)", ce ? ce.localizedDescription.UTF8String : "no error given");
+            }
+        } });
+        return;
+    }
+#endif
+    if (compact) g_compact_bad = 1;
 }
 static id<MTLComputePipelineState> cps_new(id<MTLFunction> f, NSError **e) {
     pso4_init();
-    MTL4FunctionDescriptor *fd = fn4_of(f); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
-    if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
-        d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-        if (g_arch_bundle && (ps = [g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil])) atomic_fetch_add(&g_cps_arch, 1);
-        else for (id<MTL4Archive> a in g_arch4) if ((ps = [a newComputePipelineStateWithDescriptor:d error:nil])) {   // arch_capture_cs writes them to plain files only
-            atomic_fetch_add(&g_cps_run, 1);
-            if (g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
-            break;
+    id<MTLComputePipelineState> ps = nil;
+    id d_obj = nil;
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            MTL4FunctionDescriptor *fd = fn4_of(f); MTL4ComputePipelineDescriptor *d = nil; uint64_t t0 = bp_now();
+            if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
+                d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd; d_obj = d;
+                if (g_arch_bundle && (ps = [(id<MTL4Archive>)g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil])) atomic_fetch_add(&g_cps_arch, 1);
+                else for (id<MTL4Archive> a in g_arch4) if ((ps = [a newComputePipelineStateWithDescriptor:d error:nil])) {   // arch_capture_cs writes them to plain files only
+                    atomic_fetch_add(&g_cps_run, 1);
+                    if (g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
+                    break;
+                }
+                atomic_fetch_add(&g_cps_look_ns, bp_now() - t0);
+                if (ps) return ps;
+            }
         }
-        atomic_fetch_add(&g_cps_look_ns, bp_now() - t0);
-        if (ps) return ps;
     }
+#endif
     uint64_t t1 = bp_now();
     ps = [g_dev newComputePipelineStateWithFunction:f error:e];
-    if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d, 0); }
+    if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d_obj, 0); }
     return ps;
 }
 // Writes one flush period's captures as the next file of the archive, on g_arch_q once every compile in the period has returned
@@ -8622,7 +8987,12 @@ static void arch_write_file(ArchEpoch *ep) {
     uint64_t t0 = bp_now(); NSError *e = nil;
     NSString *path = [g_arch_dir stringByAppendingPathComponent:[NSString stringWithFormat:vd || cs ? @"%05d.mtl4a" : @"p%05d.mtl4a", g_arch_seq++]], *tmp = [path stringByAppendingString:@".tmp"];
     if (ep->compacting) [arch_compact_stamp() writeToFile:arch_compact_marker() atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    BOOL ok = [ep->ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&e];
+    BOOL ok = NO;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        ok = [(id<MTL4PipelineDataSetSerializer>)ep->ser serializeAsArchiveAndFlushToURL:[NSURL fileURLWithPath:tmp] error:&e];
+    }
+#endif
     if (ep->compacting) unlink(arch_compact_marker().fileSystemRepresentation);
     atomic_fetch_sub(&g_arch_new, n); atomic_fetch_sub(&g_arch_new_vd, vd);
     ok = ok && !rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
@@ -8671,13 +9041,14 @@ static void arch_compact_finish(void) {   // after every period that may hold re
     MLOG("pipeline archive compacted: %lu files of bases with a vertex layout gave %d bases to the files just written and were removed", (unsigned long)g_compact_files.count, (int)g_compacted);
     g_compact_files = nil;
 }
-static void pso_col4(MTL4RenderPipelineColorAttachmentDescriptor *a, MTLRenderPipelineColorAttachmentDescriptor *c) {
+#if DM_HAVE_MTL4_SDK
+static void pso_col4(MTL4RenderPipelineColorAttachmentDescriptor *a, MTLRenderPipelineColorAttachmentDescriptor *c) API_AVAILABLE(ios(26.0), macos(26.0)) {
     a.pixelFormat = c.pixelFormat; a.writeMask = c.writeMask; a.blendingState = c.blendingEnabled ? MTL4BlendStateEnabled : MTL4BlendStateDisabled;
     a.sourceRGBBlendFactor = c.sourceRGBBlendFactor; a.destinationRGBBlendFactor = c.destinationRGBBlendFactor; a.rgbBlendOperation = c.rgbBlendOperation;
     a.sourceAlphaBlendFactor = c.sourceAlphaBlendFactor; a.destinationAlphaBlendFactor = c.destinationAlphaBlendFactor; a.alphaBlendOperation = c.alphaBlendOperation;
 }
 // pso_desc's descriptor as a Metal 4 one: unspec leaves every colour attachment unspecialized (the base), else copies them. nil when a function has no Metal 4 descriptor (fn4_of)
-static MTL4RenderPipelineDescriptor *pso_desc4(MTLRenderPipelineDescriptor *d, int unspec) {
+static MTL4RenderPipelineDescriptor *pso_desc4(MTLRenderPipelineDescriptor *d, int unspec) API_AVAILABLE(ios(26.0), macos(26.0)) {
     // Metal 4 requires a fragment function when rasterization is enabled. Depth-only draws still need rasterization.
     if (d.rasterizationEnabled && !d.fragmentFunction) return nil;
     MTL4FunctionDescriptor *vf = fn4_of(d.vertexFunction), *ff = d.fragmentFunction ? fn4_of(d.fragmentFunction) : nil;
@@ -8696,6 +9067,7 @@ static MTL4RenderPipelineDescriptor *pso_desc4(MTLRenderPipelineDescriptor *d, i
     }
     return m;
 }
+#endif
 static void pbase_key_of(MTLRenderPipelineDescriptor *d, pbase_key *k) {
     memset(k, 0, sizeof *k);
     k->vf = (__bridge const void *)d.vertexFunction; k->ff = (__bridge const void *)d.fragmentFunction;
@@ -8720,7 +9092,8 @@ static id<MTLRenderPipelineState> pso_build_dev(MTLRenderPipelineDescriptor *d, 
 // (NSZombieEnabled: -[MTL4RenderPipelineDescriptor release]: message sent to deallocated instance; Axiom Verge with DM_PSO_MTL4=1). That one release freed it, so the driver keeps no
 // reference of its own. The first call finds out which: a weak reference outlives the call's own pool only if the caller owns the descriptor. The answer holds for the process: every base
 // comes from the one device's compiler or its archives (with the Metal debug layer on, every one is wrapped alike). *own: 0 not known yet, 1 returned retained, 2 returned autoreleased
-static MTL4RenderPipelineDescriptor *spec_desc(id base, _Atomic int *own) {   // base: the base pipeline (id: the test gives stand-ins of both kinds)
+#if DM_HAVE_MTL4_SDK
+static MTL4RenderPipelineDescriptor *spec_desc(id base, _Atomic int *own) API_AVAILABLE(ios(26.0), macos(26.0)) {   // base: the base pipeline (id: the test gives stand-ins of both kinds)
     void *(*call)(id, SEL) = (void *(*)(id, SEL))objc_msgSend; SEL sel = @selector(newRenderPipelineDescriptorForSpecialization);
     int o = atomic_load_explicit(own, memory_order_relaxed);
     if (o == 1) return (__bridge_transfer MTL4RenderPipelineDescriptor *)call(base, sel);
@@ -8734,6 +9107,7 @@ static MTL4RenderPipelineDescriptor *spec_desc(id base, _Atomic int *own) {   //
     CFRelease(raw);   // the call's +1; s holds its own
     return s;
 }
+#endif
 static _Atomic int g_spec_own;
 // The pipeline pso_desc describes: its base (built, from the archive or already made), then specialized with its colour state. Called on several threads.
 // compile 0: nil on an archive miss (*e untouched), with no MTLDevice fallback. Prewarm compaction may still refresh a found base for serialization.
@@ -8747,73 +9121,83 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, N
         return nil;
     }
     pso4_init();
-    int rast = d.rasterizationEnabled;
-    // A pipeline specialized from a base with open colour state gives its fragment function 0 for [[primitive_id]], where one built whole gives the real IDs (macOS 27.2, Apple M6: 4 triangles of a draw
-    // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID gets a whole pipeline, with no base to share. Fire Emblem Fortune's Weave's
-    // ambient occlusion draws 4 triangles and writes the array layer of each one's primitive ID: every one wrote layer 0, so 3 pixels in 4 had no sun light. A platform limit: the ID has no other source
-    if (rast && g_comp4 && [d.label isEqualToString:PSO_WHOLE]) {
-        MTL4RenderPipelineDescriptor *whole = pso_desc4(d, 0);
-        if (whole) { if (!compile) return nil; return [g_comp4 newRenderPipelineStateWithDescriptor:whole compilerTaskOptions:nil error:e]; }
-    }
-    MTL4RenderPipelineDescriptor *b = g_comp4 ? pso_desc4(d, rast) : nil;   // with rasterization off there is no colour state to leave open: the base is the pipeline
-    if (!b) { if (!compile) return nil; g_pb_legacy++; return pso_build_dev(d, e); }
-    pbase_key bk; pbase_key_of(d, &bk);
-    id<MTLRenderPipelineState> base = nil; PbaseBuild *job = nil; int owner = 0;
-    for (;;) {
-        os_unfair_lock_lock(&g_pbase_lock);
-        base = hm_get_id(&g_pbase, &bk); job = nil; owner = 0;
-        if (!base) {
-            job = hm_get_id(&g_pbase_pending, &bk);
-            if (!job) { job = [PbaseBuild new]; job->done = dispatch_group_create(); dispatch_group_enter(job->done); hm_put_id(&g_pbase_pending, &bk, job); owner = 1; }
-        }
-        os_unfair_lock_unlock(&g_pbase_lock);
-        if (!job || owner) break;
-        if (!compile) return nil;   // another thread is taking or building it: no wait for the Metal compiler
-        dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER); base = job->ps;
-        if (base) break;
-        if (job->compiled) { if (e) *e = job->error; return nil; }
-        // its owner only looked in the archive (compile 0) and found none: build it here
-    }
-    if (base) g_pb_reused++;
-    else {
-        uint64_t t0 = bp_now();
-        int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // a vertex layout (MTLVertexFormatInvalid is 0)
-        if (!vd) for (id<MTL4Archive> a in g_arch4p) if ((base = [a newRenderPipelineStateWithDescriptor:b error:nil])) break;
-        int from_run = 0;
-        if (!base) for (id<MTL4Archive> a in g_arch4) if ((base = [a newRenderPipelineStateWithDescriptor:b error:nil])) { from_run = 1; break; }
-        uint64_t t1 = bp_now();
-        if (base) { g_pb_archived++; g_pt_hit_n++; g_pt_hit_ns += t1 - t0; }
-        if (base && from_run && g_compact_enabled && atomic_load(&g_warm_running)) {
-            // Metal can crash in materializeAirNTFromOnlineForSlice when serializing archive imports mixed with fresh bases (#342).
-            // Work around that framework bug by capturing the original shader functions, without lookupArchives. The normal compiler cache still applies.
-            int cap = 0; id<MTLRenderPipelineState> cb = arch_capturing() ? arch_capture(b, nil, vd, &cap) : nil;
-            if (cb) base = cb;
-            if (cap) g_compacted++; else g_compact_bad = 1;   // not in the new files: the old ones stay
-        }
-        if (!base) {
-            if (g_arch4.count + g_arch4p.count) { g_pt_miss_n++; g_pt_miss_ns += t1 - t0; }
-            if (compile) {
-                NSError *be = nil; base = arch_capture(b, &be, vd, NULL); job->error = be; job->compiled = 1;
-                g_pt_comp_ns += bp_now() - t1;
-                if (base) { g_pb_built++; if (g_arch_cap) arch_note_new(); }
+#if DM_HAVE_MTL4_SDK
+    if (g_comp4 && !g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            int rast = d.rasterizationEnabled;
+            // A pipeline specialized from a base with open colour state gives its fragment function 0 for [[primitive_id]], where one built whole gives the real IDs (macOS 27.2, Apple M6: 4 triangles of a draw
+            // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID gets a whole pipeline, with no base to share. Fire Emblem Fortune's Weave's
+            // ambient occlusion draws 4 triangles and writes the array layer of each one's primitive ID: every one wrote layer 0, so 3 pixels in 4 had no sun light. A platform limit: the ID has no other source
+            if (rast && [d.label isEqualToString:PSO_WHOLE]) {
+                MTL4RenderPipelineDescriptor *whole = pso_desc4(d, 0);
+                if (whole) { if (!compile) return nil; return [(id<MTL4Compiler>)g_comp4 newRenderPipelineStateWithDescriptor:whole compilerTaskOptions:nil error:e]; }
+            }
+            MTL4RenderPipelineDescriptor *b = pso_desc4(d, rast);   // with rasterization off there is no colour state to leave open: the base is the pipeline
+            if (b) {
+                pbase_key bk; pbase_key_of(d, &bk);
+                id<MTLRenderPipelineState> base = nil; PbaseBuild *job = nil; int owner = 0;
+                for (;;) {
+                    os_unfair_lock_lock(&g_pbase_lock);
+                    base = hm_get_id(&g_pbase, &bk); job = nil; owner = 0;
+                    if (!base) {
+                        job = hm_get_id(&g_pbase_pending, &bk);
+                        if (!job) { job = [PbaseBuild new]; job->done = dispatch_group_create(); dispatch_group_enter(job->done); hm_put_id(&g_pbase_pending, &bk, job); owner = 1; }
+                    }
+                    os_unfair_lock_unlock(&g_pbase_lock);
+                    if (!job || owner) break;
+                    if (!compile) return nil;   // another thread is taking or building it: no wait for the Metal compiler
+                    dispatch_group_wait(job->done, DISPATCH_TIME_FOREVER); base = job->ps;
+                    if (base) break;
+                    if (job->compiled) { if (e) *e = job->error; return nil; }
+                    // its owner only looked in the archive (compile 0) and found none: build it here
+                }
+                if (base) g_pb_reused++;
+                else {
+                    uint64_t t0 = bp_now();
+                    int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // a vertex layout (MTLVertexFormatInvalid is 0)
+                    if (!vd) for (id<MTL4Archive> a in g_arch4p) if ((base = [a newRenderPipelineStateWithDescriptor:b error:nil])) break;
+                    int from_run = 0;
+                    if (!base) for (id<MTL4Archive> a in g_arch4) if ((base = [a newRenderPipelineStateWithDescriptor:b error:nil])) { from_run = 1; break; }
+                    uint64_t t1 = bp_now();
+                    if (base) { g_pb_archived++; g_pt_hit_n++; g_pt_hit_ns += t1 - t0; }
+                    if (base && from_run && g_compact_enabled && atomic_load(&g_warm_running)) {
+                        // Metal can crash in materializeAirNTFromOnlineForSlice when serializing archive imports mixed with fresh bases (#342).
+                        // Work around that framework bug by capturing the original shader functions, without lookupArchives. The normal compiler cache still applies.
+                        int cap = 0; id<MTLRenderPipelineState> cb = arch_capturing() ? arch_capture(b, nil, vd, &cap) : nil;
+                        if (cb) base = cb;
+                        if (cap) g_compacted++; else g_compact_bad = 1;   // not in the new files: the old ones stay
+                    }
+                    if (!base) {
+                        if (g_arch4.count + g_arch4p.count) { g_pt_miss_n++; g_pt_miss_ns += t1 - t0; }
+                        if (compile) {
+                            NSError *be = nil; base = arch_capture(b, &be, vd, NULL); job->error = be; job->compiled = 1;
+                            g_pt_comp_ns += bp_now() - t1;
+                            if (base) { g_pb_built++; if (g_arch_cap) arch_note_new(); }
+                        }
+                    }
+                    if (base || compile) g_pb_base_ns += bp_now() - t0;
+                    os_unfair_lock_lock(&g_pbase_lock);
+                    job->ps = base;
+                    if (base) hm_put_id(&g_pbase, &bk, base);
+                    hm_rel(nvn_hm_del(&g_pbase_pending, &bk)); dispatch_group_leave(job->done);
+                    os_unfair_lock_unlock(&g_pbase_lock);
+                    if (!base) { if (compile && e) *e = job->error; return nil; }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): job stays in g_pbase_pending (hm_put_id's CFBridgingRetain) until hm_rel releases it, not a leak
+                }
+                if (!rast) return base;   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): job stays in g_pbase_pending (hm_put_id's CFBridgingRetain) until hm_rel releases it, not a leak
+                uint64_t ts = bp_now();
+                MTL4RenderPipelineDescriptor *s = spec_desc(base, &g_spec_own);
+                for (int i = 0; i < 8; i++) pso_col4(s.colorAttachments[i], d.colorAttachments[i]);
+                id<MTLRenderPipelineState> ps = [(id<MTL4Compiler>)g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:s pipeline:base error:e];
+                if (ps) g_pb_spec++;
+                g_pt_spec_ns += bp_now() - ts;
+                return ps;
             }
         }
-        if (base || compile) g_pb_base_ns += bp_now() - t0;
-        os_unfair_lock_lock(&g_pbase_lock);
-        job->ps = base;
-        if (base) hm_put_id(&g_pbase, &bk, base);
-        hm_rel(nvn_hm_del(&g_pbase_pending, &bk)); dispatch_group_leave(job->done);
-        os_unfair_lock_unlock(&g_pbase_lock);
-        if (!base) { if (compile && e) *e = job->error; return nil; }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): job stays in g_pbase_pending (hm_put_id's CFBridgingRetain) until hm_rel releases it, not a leak
     }
-    if (!rast) return base;   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): job stays in g_pbase_pending (hm_put_id's CFBridgingRetain) until hm_rel releases it, not a leak
-    uint64_t ts = bp_now();
-    MTL4RenderPipelineDescriptor *s = spec_desc(base, &g_spec_own);
-    for (int i = 0; i < 8; i++) pso_col4(s.colorAttachments[i], d.colorAttachments[i]);
-    id<MTLRenderPipelineState> ps = [g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:s pipeline:base error:e];
-    if (ps) g_pb_spec++;
-    g_pt_spec_ns += bp_now() - ts;
-    return ps;
+#endif
+    if (!compile) return nil;
+    g_pb_legacy++;
+    return pso_build_dev(d, e);
 }
 static id<MTLRenderPipelineState> pso_build(MTLRenderPipelineDescriptor *d, NSError **e) { return pso_build_ex(d, e, 1); }
 // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
@@ -9013,7 +9397,8 @@ static NSDictionary<NSString *, NSString *> *pre_fail_load(NSString *path, NSStr
     if ([head isEqualToString:pre_fail_head(want)]) return pairs;
     *other = 1; return @{};
 }
-static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   // as shader_load notes them (fn4_note): constants specialized with an empty set
+#if DM_HAVE_MTL4_SDK
+static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) API_AVAILABLE(ios(26.0), macos(26.0)) {   // as shader_load notes them (fn4_note): constants specialized with an empty set
     id<MTLFunction> f = [lib newFunctionWithName:name]; if (!f) return nil;
     MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
     if (!f.functionConstantsDictionary.count) return ld;
@@ -9021,7 +9406,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
 }
 static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
-static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
+static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) API_AVAILABLE(ios(26.0), macos(26.0)) {
     NSDictionary *vj = pre_json(vk), *fj = pre_json(fk);
     if (!vj || !fj || ![vj[@"chain"] isEqual:@DMSH_CHAIN] || ![fj[@"chain"] isEqual:@DMSH_CHAIN]) return nil;
     if (vj[@"mesh_stage"]) return nil;   // a mesh shader's pair (shader_pairs.tsv holds them for its padding): mesh pipelines are built at the draw (nvn_geometry.inc mtk_pso), no base
@@ -9043,22 +9428,31 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
         a.rgbBlendOperation = a.alphaBlendOperation = MTLBlendOperationUnspecialized; }
     return m;
 }
+#endif
 static void pre_pair(NSString *vk, NSString *fk, int zero) {
-    @autoreleasepool {
-        if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return; }
-        MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
-        if (!m) { g_pre_skipped++; return; }
-        for (id<MTL4Archive> a in g_arch4p) if ([a newRenderPipelineStateWithDescriptor:m error:nil]) { g_pre_archived++; return; }
-        for (id<MTL4Archive> a in g_arch4) if ([a newRenderPipelineStateWithDescriptor:m error:nil]) { g_pre_archived++; return; }
-        NSError *e = nil; id ps = arch_capture(m, &e, 0, NULL);
-        if (ps) g_pre_built++;
-        else {
-            if (g_pre_failed++ < 4) MLOG("[RED] pipeline prebuild: the base of %s + %s failed: %s", vk.UTF8String, fk.UTF8String, e.localizedDescription.UTF8String);
-            NSString *why = [[[e.localizedDescription ?: @"no error" componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
-                              filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]] componentsJoinedByString:@" "];
-            os_unfair_lock_lock(&g_pre_fail_lock); [g_pre_fails addObject:[NSString stringWithFormat:@"fail\t%@\t%@\t%@", vk, fk, why]]; os_unfair_lock_unlock(&g_pre_fail_lock);
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        @autoreleasepool {
+            if (g_pre_known.count && g_pre_known[[NSString stringWithFormat:@"%@\t%@", vk, fk]]) { g_pre_skipped++; g_pre_known_n++; return; }
+            MTL4RenderPipelineDescriptor *m = pre_desc(vk, fk, zero);
+            if (!m) { g_pre_skipped++; return; }
+            for (id<MTL4Archive> a in g_arch4p) if ([a newRenderPipelineStateWithDescriptor:m error:nil]) { g_pre_archived++; return; }
+            for (id<MTL4Archive> a in g_arch4) if ([a newRenderPipelineStateWithDescriptor:m error:nil]) { g_pre_archived++; return; }
+            NSError *e = nil; id ps = arch_capture(m, &e, 0, NULL);
+            if (ps) g_pre_built++;
+            else {
+                if (g_pre_failed++ < 4) MLOG("[RED] pipeline prebuild: the base of %s + %s failed: %s", vk.UTF8String, fk.UTF8String, e.localizedDescription.UTF8String);
+                NSString *why = [[[e.localizedDescription ?: @"no error" componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                                  filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"length > 0"]] componentsJoinedByString:@" "];
+                os_unfair_lock_lock(&g_pre_fail_lock); [g_pre_fails addObject:[NSString stringWithFormat:@"fail\t%@\t%@\t%@", vk, fk, why]]; os_unfair_lock_unlock(&g_pre_fail_lock);
+            }
         }
+        return;
     }
+#else
+    (void)vk; (void)fk; (void)zero;
+#endif
+    g_pre_skipped++;
 }
 // What a prebuild covers (prebuilt.tsv): the chain version, the depth mode, and the pair lists' length in bytes and SHA-256 (first 16 hex digits). dm/gfx/tools/pso_offline.py writes
 // the same for the archive it makes offline, from the same files
@@ -9090,12 +9484,18 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
     NSMutableArray<NSArray<NSString *> *> *cand = [NSMutableArray array];
     for (NSArray<NSString *> *p in pairs) if (![left containsObject:@[p[0], p[1]]]) [cand addObject:p];
     uint64_t t0 = bp_now(); int probed = 0, found = 0; NSUInteger n = cand.count;
-    for (NSUInteger k = 0; k < PRE_PROBE && k < n; k++) @autoreleasepool {
-        NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
-        MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
-        if (!m) continue;
-        probed++; found += [g_arch_bundle newRenderPipelineStateWithDescriptor:m error:nil] != nil;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        for (NSUInteger k = 0; k < PRE_PROBE && k < n; k++) @autoreleasepool {
+            NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
+            MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
+            if (!m) continue;
+            probed++; found += [(id<MTL4Archive>)g_arch_bundle newRenderPipelineStateWithDescriptor:m error:nil] != nil;
+        }
     }
+#else
+    (void)n;
+#endif
     int ok = probed > 0 && found == probed;   // skipped samples give no evidence that this system can take a base from the archive
     MLOG("pipeline archive bundled with the app: %s (%d of %d probed bases found, %.1f ms)%s", ok ? "holds the bases of every shader pair" : "this system does not take its bases",
          found, probed, (bp_now() - t0) / 1e6, ok ? "" : ": the device builds them");
@@ -9105,7 +9505,12 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
 // does not say. Not hw.perflevel0: on the chips with three core levels that is only the Super cores (2 on an M6, 5 on an M5 Pro), which gave the tool 1 and 4 workers
 // (docs/reference/shaders.md, A prebuild pool sized from the Super cores). The prepare step keeps the active cores (no measurement on an iPhone, where this count is unread), the background pools a share of level 0
 static int compile_tasks(void) {
-    NSUInteger n = [(id)g_dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)] ? g_dev.maximumConcurrentCompilationTaskCount : 0;
+    NSUInteger n = 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        n = [(id)g_dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)] ? g_dev.maximumConcurrentCompilationTaskCount : 0;
+    }
+#endif
     if (n >= 2) return (int)n;
     int c = 0; size_t sz = sizeof c; if (sysctlbyname("hw.activecpu", &c, &sz, NULL, 0) || c < 2) c = 2;
     return c;
@@ -10161,11 +10566,11 @@ static inline void args_sync_dirty(void) {
     }
 }
 static NSUInteger g_args_mesh;   // nonzero: geometry-stage arguments go to this slot of the vertex table, which the mesh stage shares (geo_mesh_draw)
-static void bind_args(id<MTLCommandEncoder> en, int nvn_stage, int metal_vertex, id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
-    if (g_args_mesh && nvn_stage == 2) { enc_r_vbuf((id<MTL4RenderCommandEncoder>)en, g_args_mesh, gpu); return; }
-    if (nvn_stage == 3) { if (!gpu) gpu = dummy_buf_gpu(); if (rec_on()) rec_table_op(RO_T_ADDR, g_ot, gpu, ai); else [g_ot setAddress:gpu atIndex:ai]; return; }   // a task shader: the object stage's table (mesh_tasks_draw)
-    if (nvn_stage == 5 || nvn_stage == 2) enc_c_args((id<MTLComputeCommandEncoder>)en, gpu, ai);
-    else enc_r_args((id<MTLRenderCommandEncoder>)en, metal_vertex ? MTLRenderStageVertex : MTLRenderStageFragment, gpu, ai);
+static void bind_args(id en, int nvn_stage, int metal_vertex, id<MTLBuffer> ab, uint64_t gpu, size_t off, NSUInteger ai) {
+    if (g_args_mesh && nvn_stage == 2) { enc_r_vbuf(en, g_args_mesh, gpu); return; }
+    if (nvn_stage == 3) { if (!gpu) gpu = dummy_buf_gpu(); enc_tbl_set_addr(g_ot, gpu, ai); return; }   // a task shader: the object stage's table (mesh_tasks_draw)
+    if (nvn_stage == 5 || nvn_stage == 2) enc_c_args(en, gpu, ai);
+    else enc_r_args(en, metal_vertex ? MTLRenderStageVertex : MTLRenderStageFragment, gpu, ai);
 }
 // Static constant buffers of route B: the Ryujinx support_buffer (layout in Ryujinx.Graphics.Shader/SupportBuffer.cs: alpha_test u32, is_bgra u32[8],
 // viewport_inverse f4, viewport_size f4, frag_scale_count i32, render_scale f32[73]..., each field aligned to 16 bytes) and the all-0 driver constant segment (64 KB = the upper bound declared by shaders)
@@ -10938,26 +11343,26 @@ static void dummy_prewarm(void) {
         uint64_t tr = dummy_tex_rid(MTLTextureType2D, NVN_DPF_FLOAT);
         uint64_t sr = dummy_samp().gpuResourceID._impl;
         for (NSUInteger k = 0; k < 31; k++) {
-            if (real_vt) [(id<MTL4ArgumentTable>)real_vt setAddress:dgpu atIndex:k];
-            if (real_ft) [(id<MTL4ArgumentTable>)real_ft setAddress:dgpu atIndex:k];
-            if (real_ct) [(id<MTL4ArgumentTable>)real_ct setAddress:dgpu atIndex:k];
-            if (real_ot) [(id<MTL4ArgumentTable>)real_ot setAddress:dgpu atIndex:k];
-            if (real_up_ct) [(id<MTL4ArgumentTable>)real_up_ct setAddress:dgpu atIndex:k];
+            if (real_vt) dm_tbl_set_addr_real(real_vt, dgpu, k);
+            if (real_ft) dm_tbl_set_addr_real(real_ft, dgpu, k);
+            if (real_ct) dm_tbl_set_addr_real(real_ct, dgpu, k);
+            if (real_ot) dm_tbl_set_addr_real(real_ot, dgpu, k);
+            if (real_up_ct) dm_tbl_set_addr_real(real_up_ct, dgpu, k);
             g_vt_addr[k] = dgpu;
         }
-        if (real_vt) [(id<MTL4ArgumentTable>)real_vt setTexture:(MTLResourceID){tr} atIndex:0];
-        if (real_ft) [(id<MTL4ArgumentTable>)real_ft setTexture:(MTLResourceID){tr} atIndex:0];
-        if (real_ct) [(id<MTL4ArgumentTable>)real_ct setTexture:(MTLResourceID){tr} atIndex:0];
-        if (real_ot) [(id<MTL4ArgumentTable>)real_ot setTexture:(MTLResourceID){tr} atIndex:0];
+        if (real_vt) dm_tbl_set_tex_real(real_vt, tr, 0);
+        if (real_ft) dm_tbl_set_tex_real(real_ft, tr, 0);
+        if (real_ct) dm_tbl_set_tex_real(real_ct, tr, 0);
+        if (real_ot) dm_tbl_set_tex_real(real_ot, tr, 0);
         if (g_present_args) {
-            [(id<MTL4ArgumentTable>)g_present_args setAddress:dgpu atIndex:0];
-            [(id<MTL4ArgumentTable>)g_present_args setTexture:(MTLResourceID){tr} atIndex:0];
-            [(id<MTL4ArgumentTable>)g_present_args setSamplerState:(MTLResourceID){sr} atIndex:0];
+            dm_tbl_set_addr_real(g_present_args, dgpu, 0);
+            dm_tbl_set_tex_real(g_present_args, tr, 0);
+            dm_tbl_set_samp_real(g_present_args, sr, 0);
         }
         g_vt_valid = 0x7fffffff;
     }
 }
-static id<MTL4RenderCommandEncoder> rp_begin(void);
+static id rp_begin(void);
 // ---------- Pass lookahead: does this pass use depth / stencil ----------
 // When opening a pass, scan forward from the op after the current draw, simulating the changes of depth-stencil state, up to where this pass must end (target reset, copy, compute dispatch -
 // matching one-to-one the ops that end a pass in the replay). If no draw in between enables depth test / depth write / stencil test, this pass may leave the depth attachment unattached:
@@ -11816,7 +12221,7 @@ static void fz_check_run(const fuse_t *fz) {
     for (int a = 0; a < na; a++) {
         id<MTLTexture> t = att[a], c = scr[a]; NSUInteger W = t.width, H = t.height, bpp = (NSUInteger)(att_bytes(t, 0) / (W * H));
         id<MTLBuffer> b1 = [g_dev newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared], b2 = [g_dev newBufferWithLength:W * H * bpp options:MTLResourceStorageModeShared];
-        id<MTL4ComputeCommandEncoder> b = blit();
+        id b = blit();
         enc_b_copy_texture_buffer(b, c, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), b1, 0, W * bpp, W * H * bpp);
         enc_b_copy_texture_buffer(b, t, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(W, H, 1), b2, 0, W * bpp, W * H * bpp);
         unsigned long long ser = sers[a], pass = g_stat_pass, frame = atomic_load(&g_cur_frame); NSUInteger nb = W * H * bpp;
@@ -12522,7 +12927,8 @@ static void ms_poll(void) {
         if (s->full) MLOG("[mag] F%llu scan buffer full; the remaining passes of this frame were not scanned", (unsigned long long)s->frame);
         s->busy = 0; s->n = 0; s->used = 0; s->full = 0; }
 }
-void ms_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
+void ms_note(id pd_obj, NSUInteger nc) {
+    MTLRenderPassDescriptor *pd = (MTLRenderPassDescriptor *)pd_obj;
     g_ms_na = 0; if (!ms_on()) return;
     uint64_t f = atomic_load(&g_cur_frame);
     if (f != g_ms_curf) {   // a new frame: the previous scan frame's counts are processed once its submission completes
@@ -12541,12 +12947,18 @@ void ms_after(void) {
     if (!g_ms_na) return;
     int na = g_ms_na; g_ms_na = 0;
     if (g_ms_cur < 0 || g_stat_pass != g_ms_apass) { for (int i = 0; i < na; i++) g_ms_att[i] = nil; return; }
-    static int failed; static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int logged_att;
+    static int failed; static id<MTLComputePipelineState> ps; static id at; static int logged_att;
     if (failed) return;
     if (!ps) { NSError *e = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(k_ms_msl) options:nil error:&e]; id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ms"] : nil;
         ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
-        if (!ps || !at) { failed = 1; MLOG("[RED] DM_NVN_MAGSCAN: cannot create the compute pipeline %s", e.localizedDescription.UTF8String); return; } }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
+        if (!ps || (!g_mtl3 && !at)) { failed = 1; MLOG("[RED] DM_NVN_MAGSCAN: cannot create the compute pipeline %s", e.localizedDescription.UTF8String); return; } }
     ms_scan *s = &g_ms_s[g_ms_cur]; int pdist = g_ms_pframe == s->frame && g_ms_ppass != ~0ull ? (int)((int64_t)g_stat_pass - (int64_t)g_ms_ppass) : 9999;
     for (int i = 0; i < na; i++) { id<MTLTexture> t = g_ms_att[i]; g_ms_att[i] = nil;
         MTLPixelFormat pf = t.pixelFormat;
@@ -12564,8 +12976,16 @@ void ms_after(void) {
         uint32_t *o = (uint32_t *)((uint8_t *)s->b.contents + s->used); o[0] = w; o[1] = h; o[2] = tw; o[3] = 0;
         ms_ent *e = &s->e[s->n++]; e->pass_idx = g_stat_pass - g_ms_first; e->ser = g_ms_aser[i]; e->att = i; e->pdist = pdist; e->fmt = (int)pf; e->w = w; e->h = h; e->off = s->used; s->used += need;
         if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-        id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin(NULL); [ce setArgumentTable:at];
-        [at setTexture:v.gpuResourceID atIndex:0]; [at setAddress:s->b.gpuAddress + e->off atIndex:0];
+        id ce = enc_c_begin(NULL);
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            if (at && [ce respondsToSelector:@selector(setArgumentTable:)]) {
+                [(id<MTL4ComputeCommandEncoder>)ce setArgumentTable:(id<MTL4ArgumentTable>)at];
+                [(id<MTL4ArgumentTable>)at setTexture:v.gpuResourceID atIndex:0];
+                [(id<MTL4ArgumentTable>)at setAddress:s->b.gpuAddress + e->off atIndex:0];
+            }
+        }
+#endif
         if ([ce respondsToSelector:@selector(setTexture:atIndex:)]) {
             [(id<MTLComputeCommandEncoder>)ce setTexture:v atIndex:0];
         }
@@ -12802,7 +13222,7 @@ static void fb_prepare(NvProg *pr) {
             id<MTLTexture> snap = e->snap;
             if (fresh) {
                 if (g_enc) rp_end();
-                id<MTL4ComputeCommandEncoder> be = blit(); enc_b_copy_texture(be, base, (NSUInteger)sl, (NSUInteger)lv, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), snap, 0, 0, MTLOriginMake(0, 0, 0));
+                id be = blit(); enc_b_copy_texture(be, base, (NSUInteger)sl, (NSUInteger)lv, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), snap, 0, 0, MTLOriginMake(0, 0, 0));
                 if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
             } else if (g_enc && (g_fb_rmask >> k & 1)) rp_end();   // an earlier draw of this pass read the attachment directly: it must not see this pass's writes
             if (!g_enc) fb_pass_sync();
@@ -12853,12 +13273,18 @@ static void ixc_take(const p_draw *dw, const p_draw_idx *di) {
     if (g_ixc_n < IXC_MAX && !ixc_find(dw, di)) g_ixc[g_ixc_n++] = (ixc_ent){dw ? dw->ind : di->ind, dw ? 0 : di->ibuf, dw ? dw->prim : di->prim, dw ? -1 : di->itype, 0, 0, 0};
 }
 static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
-    static id<MTLComputePipelineState> ps[2]; static id<MTL4ArgumentTable> at; static int failed;
+    static id<MTLComputePipelineState> ps[2]; static id at; static int failed;
     if (failed) return;
-    if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("ixc", &e);
+    if (!ps[0]) { NSError *e = nil; id<MTLLibrary> lib = host_lib("ixc", &e);
         for (int k = 0; k < 2 && lib; k++) { id<MTLFunction> f = [lib newFunctionWithName:k ? @"ixc_expand" : @"ixc_arrays"]; ps[k] = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil; }
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps[0] && ps[1] ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
-        if (!at) { failed = 1; MLOG("[RED] indirect draw conversion: cannot create the compute pipeline %s (indirect draws of quads / fans / 8-bit indices are skipped)", e.localizedDescription.UTF8String); return; } }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && ps[0] && ps[1]) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
+        if (!ps[0] || !ps[1] || (!g_mtl3 && !at)) { failed = 1; MLOG("[RED] indirect draw conversion: cannot create the compute pipeline %s (indirect draws of quads / fans / 8-bit indices are skipped)", e.localizedDescription.UTF8String); return; } }
     if (g_ixc_epoch != g_wr_epoch || g_ixc_sub != g_sub_serial || g_ixc_n > IXC_MAX - 8) { g_ixc_n = 0; g_ixc_epoch = g_wr_epoch; g_ixc_sub = g_sub_serial; }
     int n0 = g_ixc_n; ixc_take(dw, di);
     if (g_exec_next && g_ret_n <= 8) {   // Later draws in replay order (current list → callers → the rest of this submission), up to the next buffer write
@@ -12878,7 +13304,12 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
     typedef struct { uint64_t rec, ib, out, args; uint32_t prim, isz, ilen, cap; } ejob;
     id<MTLBuffer> ab; size_t ao = arena_alloc((size_t)n * (32 + sizeof(ajob)), &ab); uint64_t ag = ab.gpuAddress + ao;   // n argument records (32 bytes apart), then the arrays jobs
     ajob *aj = (ajob *)((uint8_t *)ab.contents + ao + (size_t)n * 32);
-    id<MTL4ComputeCommandEncoder> ce = enc_c_begin(NULL); [ce setArgumentTable:at];
+    id ce = enc_c_begin(NULL);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && at) {
+        if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)ce setArgumentTable:(id<MTL4ArgumentTable>)at];
+    }
+#endif
     for (int i = 0; i < n; i++) {
         ixc_ent *e = &g_ixc[n0 + i]; uint64_t rec, ib = 0; void *mb; uint64_t mo; e->args = 0;
         if (!mtl_gpu_addr(e->ind, e->itype < 0 ? 16 : 20, &mb, &mo, &rec)) continue;
@@ -12891,13 +13322,27 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
             id<MTLBuffer> ob; size_t oo = arena_alloc(IXC_CAP * 4 + sizeof(ejob), &ob);
             ejob *j = (ejob *)((uint8_t *)ob.contents + oo + IXC_CAP * 4);
             *j = (ejob){rec, ib, ob.gpuAddress + oo, ag + 32 * (uint64_t)i, (uint32_t)e->prim, e->itype == 0 ? 1u : e->itype == 1 ? 2u : 4u, (uint32_t)MIN(((__bridge id<MTLBuffer>)mb).length - mo, 0xffffffffull), IXC_CAP};
-            [at setAddress:ob.gpuAddress + oo + IXC_CAP * 4 atIndex:0]; [ce setComputePipelineState:ps[1]];
-            [ce dispatchThreadgroups:MTLSizeMake(IXC_CAP / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+#if DM_HAVE_MTL4_SDK
+            if (!g_mtl3 && at) {
+                if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ArgumentTable>)at setAddress:ob.gpuAddress + oo + IXC_CAP * 4 atIndex:0];
+            } else
+#endif
+            if ([ce respondsToSelector:@selector(setBuffer:offset:atIndex:)]) [(id<MTLComputeCommandEncoder>)ce setBuffer:ob offset:oo + IXC_CAP * 4 atIndex:0];
+            enc_c_pso(ce, ps[1]);
+            enc_c_dispatch(ce, MTLSizeMake(IXC_CAP / 64, 1, 1), MTLSizeMake(64, 1, 1));
             e->ixb = ob.gpuAddress + oo; e->ixlen = IXC_CAP * 4; e->args = ag + 32 * (uint64_t)i;
             { static int once; if (!once++) MLOG("indirect indexed draw (primitive %d, %d-byte indices) expanded to 32-bit indices on the GPU, at most %d", e->prim, e->itype == 0 ? 1 : e->itype == 1 ? 2 : 4, IXC_CAP); }
         }
     }
-    if (na) { [at setAddress:ag + (uint64_t)n * 32 atIndex:0]; [ce setComputePipelineState:ps[0]]; [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; }
+    if (na) {
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && at) {
+            if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ArgumentTable>)at setAddress:ag + (uint64_t)n * 32 atIndex:0];
+        } else
+#endif
+        if ([ce respondsToSelector:@selector(setBuffer:offset:atIndex:)]) [(id<MTLComputeCommandEncoder>)ce setBuffer:ab offset:ao + (size_t)n * 32 atIndex:0];
+        enc_c_pso(ce, ps[0]); enc_c_dispatch(ce, MTLSizeMake((NSUInteger)na, 1, 1), MTLSizeMake(1, 1, 1));
+    }
     enc_c_end(ce);
     args_dirty_all();
     if (!g_ixc_runs++) MLOG("indirect draw conversion: first time, %d draws (records for quads / fans / 8-bit indices become indexed indirect arguments in a compute pass before the render pass)", n);
@@ -12928,12 +13373,18 @@ static const wide_ent *wide_find(const p_draw_idx *di) {
 }
 static void wide_take(const p_draw_idx *di) { if (g_wide_n < WIDE_MAX && !wide_find(di)) g_wide[g_wide_n++] = (wide_ent){di->ibuf, di->count, 0}; }
 static void wide_run(const p_draw_idx *di) {
-    static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int failed;
+    static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return;
-    if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("wide", &e); id<MTLFunction> f = lib ? [lib newFunctionWithName:@"wide_u8"] : nil;
+    if (!ps) { NSError *e = nil; id<MTLLibrary> lib = host_lib("wide", &e); id<MTLFunction> f = lib ? [lib newFunctionWithName:@"wide_u8"] : nil;
         ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
-        if (!at) { failed = 1; MLOG("[RED] 8-bit index GPU expansion: cannot create the compute pipeline %s (the CPU expands them as before)", e.localizedDescription.UTF8String); return; } }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && ps) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
+        if (!ps || (!g_mtl3 && !at)) { failed = 1; MLOG("[RED] 8-bit index GPU expansion: cannot create the compute pipeline %s (the CPU expands them as before)", e.localizedDescription.UTF8String); return; } }
     if (g_wide_epoch != g_wr_epoch || g_wide_sub != g_sub_serial || g_wide_n > WIDE_MAX - 8) { g_wide_n = 0; g_wide_epoch = g_wr_epoch; g_wide_sub = g_sub_serial; }
     int n0 = g_wide_n; wide_take(di);
     if (g_exec_next && g_ret_n <= 8) {   // Later draws in replay order (current list → callers → the rest of this submission), up to the next buffer write
@@ -12950,14 +13401,25 @@ static void wide_run(const p_draw_idx *di) {
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     typedef struct { uint64_t src, dst; uint32_t n, shift; } wjob;
     id<MTLBuffer> jb; size_t jo = arena_alloc((size_t)n * sizeof(wjob), &jb); wjob *jp = (wjob *)((uint8_t *)jb.contents + jo);
-    id<MTL4ComputeCommandEncoder> ce = enc_c_begin(NULL); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
+    id ce = enc_c_begin(NULL);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && at) {
+        if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)ce setArgumentTable:(id<MTL4ArgumentTable>)at];
+    }
+#endif
+    enc_c_pso(ce, ps);
     for (int i = 0; i < n; i++) {
         wide_ent *e = &g_wide[n0 + i]; void *mb; uint64_t mo, src; e->gpu = 0;
         if (!mtl_gpu_addr(e->ibuf, (uint64_t)e->count, &mb, &mo, &src)) continue;   // the draw reports it (RED_ONCE 22)
         id<MTLBuffer> ob; size_t oo = arena_alloc((size_t)e->count * 2, &ob);
         jp[i] = (wjob){src & ~15ull, ob.gpuAddress + oo, (uint32_t)e->count, (uint32_t)(src & 15)};
-        [at setAddress:jb.gpuAddress + jo + (uint64_t)i * sizeof(wjob) atIndex:0];
-        [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)e->count + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && at) {
+            if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ArgumentTable>)at setAddress:jb.gpuAddress + jo + (uint64_t)i * sizeof(wjob) atIndex:0];
+        } else
+#endif
+        if ([ce respondsToSelector:@selector(setBuffer:offset:atIndex:)]) [(id<MTLComputeCommandEncoder>)ce setBuffer:jb offset:jo + (uint64_t)i * sizeof(wjob) atIndex:0];
+        enc_c_dispatch(ce, MTLSizeMake(((NSUInteger)e->count + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
         e->gpu = ob.gpuAddress + oo;
     }
     enc_c_end(ce);
@@ -13025,7 +13487,7 @@ static void mdi_wait(void) {
     rec_commit(g_cb, nil);
     if (!g_mdi_ev) g_mdi_ev = [g_dev newSharedEvent];
     rec_signal(g_mdi_ev, ++g_mdi_v); rec_drain();
-    uint64_t w0 = ws_t0(); int ok = [g_mdi_ev waitUntilSignaledValue:g_mdi_v timeoutMS:10000]; if (ws_on()) ws_put(WS_MDI, w0, 1);
+    uint64_t w0 = ws_t0(); int ok = dm_ev_wait_ms(g_mdi_ev, g_mdi_v, 10000); if (ws_on()) ws_put(WS_MDI, w0, 1);
     if (!ok) RED_ONCE(97, "indirect-count multi-draw: the GPU did not finish within 10 s; the count is read anyway");
     else drw_drained();
     g_cb = rec_cb_new();
@@ -13067,12 +13529,18 @@ static int mdx_find(uint64_t ind, uint64_t cnt, uint64_t *out) {   // → 1 when
     *out = e->out; return 1;
 }
 static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
-    static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int failed;
+    static id<MTLComputePipelineState> ps; static id at; static int failed;
     if (failed) return;
-    if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("mdx", &e); id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
+    if (!ps) { NSError *e = nil; id<MTLLibrary> lib = host_lib("mdx", &e); id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
         ps = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil;
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
-        if (!at) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return; } }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && ps) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
+        if (!ps || (!g_mtl3 && !at)) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return; } }
     if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_sub_serial || g_mdx_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; }
     enum { QMAX = MDX_SLOTS / 4 };
     static struct { mdx_ent *e; uint32_t i, words; } q[QMAX]; int nq = 0;
@@ -13112,8 +13580,18 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
     for (int k = 0; k < nq; k++) { mdx_ent *e = q[k].e; void *mb; uint64_t mo, rg, cg;
         if (!mtl_gpu_addr(e->ind, 4 * (q[k].words ? q[k].words : 2), &mb, &mo, &rg) || !mtl_gpu_addr(e->cnt, 4, &mb, &mo, &cg)) continue;
         e->out = og + 32 * (uint64_t)k; j[k] = (mjob){rg, cg, e->out, q[k].i, q[k].words}; }
-    id<MTL4ComputeCommandEncoder> ce = enc_c_begin(NULL); [ce setArgumentTable:at]; [at setAddress:ab.gpuAddress + ao atIndex:0]; [ce setComputePipelineState:ps];
-    [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    id ce = enc_c_begin(NULL);
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && at) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [(id<MTL4ComputeCommandEncoder>)ce setArgumentTable:(id<MTL4ArgumentTable>)at];
+            [(id<MTL4ArgumentTable>)at setAddress:ab.gpuAddress + ao atIndex:0];
+        }
+    } else
+#endif
+    if ([ce respondsToSelector:@selector(setBuffer:offset:atIndex:)]) [(id<MTLComputeCommandEncoder>)ce setBuffer:ab offset:ao atIndex:0];
+    enc_c_pso(ce, ps);
+    enc_c_dispatch(ce, MTLSizeMake((NSUInteger)nj / 64, 1, 1), MTLSizeMake(64, 1, 1));
     enc_c_end(ce);
     args_dirty_all();
     g_mdx_draws += (uint64_t)nq;
@@ -13557,7 +14035,12 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     if (!ps) { PD("Z %llu draw skipped: no render pipeline (vertex %s fragment %s)", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-"); return; }
     if (ps != g_enc_pso) { enc_r_pso(en, ps); g_enc_pso = ps; }
     if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
-        MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
+        MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)};
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) { if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; } else
+#endif
+        if ([en respondsToSelector:@selector(setVertexAmplificationCount:viewMappings:)]) [(id<MTLRenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm];
+        g_sm_applied = g_sm_cur; }
     static id<MTLDepthStencilState> cur_ds; static uint64_t cur_ds_pass;
     // Diagnostic DM_NVN_DEPTHOVR=fragment shader key prefix,...: those draws compare depth with ALWAYS, which tells "the depth test rejects every fragment" from "nothing rasterizes" (with DM_NVN_HILITE); unset = unchanged
     static char dko[8][24]; static int ndko = -1;
@@ -13848,28 +14331,31 @@ static int dispatch_own(void) {
     if (v < 0) {
         const char *e = getenv("DM_NVN_DISPATCH_OWN");
         v = (e && !strcmp(e, "1")) || pg_on();
-#if TARGET_OS_IPHONE
+#if !DM_HAVE_MTL4_SDK
         v = 1;
 #else
-        if (![g_dev respondsToSelector:@selector(supportsFamily:)] || ![g_dev supportsFamily:MTLGPUFamilyMetal4]) v = 1;
+        if (g_mtl3 || ![g_dev respondsToSelector:@selector(supportsFamily:)] || ![g_dev supportsFamily:MTLGPUFamilyMetal4]) v = 1;
 #endif
-        if (v) MLOG("compute dispatches: each in an encoder of its own (%s)", (![g_dev respondsToSelector:@selector(supportsFamily:)] || ![g_dev supportsFamily:MTLGPUFamilyMetal4]) ? "iOS/Metal 3 blit/compute separation" : "DM_NVN_DISPATCH_OWN=1 or DM_NVN_PASSGPU");
+        if (v) MLOG("compute dispatches: each in an encoder of its own (%s)", g_mtl3 ? "iOS/Metal 3 blit/compute separation" : "DM_NVN_DISPATCH_OWN=1 or DM_NVN_PASSGPU");
     }
     return v;
 }
-static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
-#if TARGET_OS_IPHONE
+static id dispatch_enc(void) {
+#if !DM_HAVE_MTL4_SDK
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    return (id<MTL4ComputeCommandEncoder>)pg_compute();
+    return pg_compute();
 #else
-    if (![g_dev respondsToSelector:@selector(supportsFamily:)] || ![g_dev supportsFamily:MTLGPUFamilyMetal4]) {
+    if (g_mtl3 || ![g_dev respondsToSelector:@selector(supportsFamily:)] || ![g_dev supportsFamily:MTLGPUFamilyMetal4]) {
         if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-        return (id<MTL4ComputeCommandEncoder>)pg_compute();
+        return pg_compute();
     }
-    id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
+    id e = blit_open(); g_gp_disp++;
     if (g_blit_ops) blit_barrier();
     g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written": the next copy or dispatch gets a barrier
-    if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
+    if (!g_blit_ct) {
+        enc_c_set_table(e, g_ct);
+        g_blit_ct = 1;
+    }
     args_dirty_all();
     return e;
 #endif
@@ -13927,7 +14413,7 @@ static void dispatch(const p_dispatch *dp) {
     // or before dispatch_enc's copy-to-dispatch barrier: otherwise the upgrade opens a second encoder, or its copy races the dispatch (#1743).
     encode_args(nil, cs, 5, 0);
     if (own && g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    id<MTLComputeCommandEncoder> ce = own ? pg_compute() : (id<MTLComputeCommandEncoder>)dispatch_enc();
+    id ce = own ? pg_compute() : dispatch_enc();
     enc_c_pso(ce, ps);
     if (cs->rf.tg_spill) {   // threadgroup memory past Metal's 32 KB, in a device buffer (dmsh_build.py tg_spill): a slice per workgroup, the workgroup's index modulo DMSH_TG_GROUPS
         uint64_t groups = dp->ind ? DMSH_TG_GROUPS : MIN((uint64_t)dp->x * dp->y * dp->z, (uint64_t)DMSH_TG_GROUPS);
@@ -13936,9 +14422,15 @@ static void dispatch(const p_dispatch *dp) {
         static int once; if (!once++) MLOG("compute shader %s: %u bytes of threadgroup memory a workgroup, past Metal's %d, from a device buffer (first dispatch %llu workgroups)", cs->key, cs->rf.tg_spill, DMSH_TG_MAX, (unsigned long long)groups);
     }
     if (dp->ind) {   // The shader reads the group counts from c0 + 0x200: copy the GPU-written ones there first (Metal 4 orders nothing inside an encoder without a barrier)
-        if (g_c0_dim_buf) { [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off size:12];
-            if (dm_sdk_ounce()) [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off - DMSH_C0_DISPATCH + DMSH_C0_DISPATCH_NVN2 size:12];
-            [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()]; }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && g_c0_dim_buf) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off size:12];
+                if (dm_sdk_ounce()) [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)ib sourceOffset:io toBuffer:g_c0_dim_buf destinationOffset:g_c0_dim_off - DMSH_C0_DISPATCH + DMSH_C0_DISPATCH_NVN2 size:12];
+                [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()];
+            }
+        }
+#endif
         enc_c_dispatch_indirect(ce, ig, MTLSizeMake(tg[0], tg[1], tg[2]));
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
     if (own) enc_c_end(ce);
@@ -13993,7 +14485,7 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     void *mb; uint64_t mo;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "texture→buffer copy destination is in no memory pool"); return; }
     sbw_note(c->src, img * nz, SBW_GPU);
-    id<MTL4ComputeCommandEncoder> b = blit();
+    id b = blit();
     if (is3d)
         enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), (__bridge id<MTLBuffer>)mb, mo, row, img);
     else
@@ -14147,7 +14639,7 @@ static void mirror_readback(const tex_t *t, id<MTLTexture> d, unsigned level, un
     size_t row = (size_t)((r->width + bw - 1) / bw) * bpb, img = row * (size_t)((r->height + bh - 1) / bh);
     id<MTLBuffer> b = mrbuf_get(img * nz);
     if (!b) { mirror_note(-1, t, level, from, 1); return; }
-    id<MTL4ComputeCommandEncoder> e = blit();
+    id e = blit();
     for (int z = 0; z < nz; z++) enc_b_copy_texture_buffer(e, d, layer0 + r->zoffset + z, level, MTLOriginMake(r->xoffset, r->yoffset, 0), MTLSizeMake(r->width, r->height, 1), b, (size_t)z * img, row, img);
     mirror_rb *m = malloc(sizeof *m); *m = (mirror_rb){*t, level, layer0, *r, row, img, (void *)CFBridgingRetain(b), absorb ? (void *)CFBridgingRetain(d.parentTexture ? d.parentTexture : d) : NULL, rb_copy_shift(t, d)};
     post((post_op){4, NULL, 0, 0, 0, 0, m, 0});
@@ -14197,7 +14689,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
         if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
         else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
     }
-    id<MTL4ComputeCommandEncoder> b = blit();
+    id b = blit();
     if (is3d)
         enc_b_copy_buffer_texture(b, sb, mo, row, img, MTLSizeMake(c->r.width, c->r.height, nz), t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset));
     else
@@ -14223,7 +14715,7 @@ static int fmt_int_or_ds(MTLPixelFormat f) {
     }
 }
 static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsigned ss, unsigned dl, unsigned ds, const NVNcopyRegion *sr, const NVNcopyRegion *dr, int linear, int mirror) {
-    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fd, fds; static id<MTLSamplerState> samp[2]; static id<MTL4ArgumentTable> at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff, fd, fds; static id<MTLSamplerState> samp[2]; static id at; static id<MTLDepthStencilState> dss, dss_s; static int failed;
     if (failed || sr->width <= 0 || sr->height <= 0 || dr->width <= 0 || dr->height <= 0) return 0;
     int depth = (s.pixelFormat == MTLPixelFormatDepth32Float || s.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 || s.pixelFormat == MTLPixelFormatDepth16Unorm) && d.pixelFormat == s.pixelFormat, stencil = depth && d.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
     if (!depth && (fmt_int_or_ds(s.pixelFormat) || fmt_int_or_ds(d.pixelFormat))) return 0;
@@ -14234,10 +14726,16 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         MTLDepthStencilDescriptor *dd = [MTLDepthStencilDescriptor new]; dd.depthCompareFunction = MTLCompareFunctionAlways; dd.depthWriteEnabled = YES; dss = [g_dev newDepthStencilStateWithDescriptor:dd];
         MTLStencilDescriptor *sd_ = [MTLStencilDescriptor new]; sd_.stencilCompareFunction = MTLCompareFunctionAlways; sd_.depthStencilPassOperation = MTLStencilOperationReplace;   // Replace writes the [[stencil]] output
         dd.frontFaceStencil = dd.backFaceStencil = sd_; dss_s = [g_dev newDepthStencilStateWithDescriptor:dd];
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 2; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
         for (int i = 0; i < 2; i++) { MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
             sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToEdge; sd.supportArgumentBuffers = YES; samp[i] = [g_dev newSamplerStateWithDescriptor:sd]; }
-        if (!vf || !ff || !fd || !fds || !dss || !dss_s || !at || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
+        if (!vf || !ff || !fd || !fds || !dss || !dss_s || (!g_mtl3 && !at) || !samp[0] || !samp[1]) { failed = 1; MLOG("[RED] cannot create the pipelines for format-converting / scaling texture copies: %s", e.localizedDescription.UTF8String); return 0; }
         pso = [NSMutableDictionary dictionary];
     }
     // Stencil: read through a stencil-only view of the source (one per layer below); without one it is cleared to 0
@@ -14266,17 +14764,31 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         if (mirror & NVN_COPY_FLAGS_MIRROR_X_BIT) { p[0] += sr->width; p[2] = -p[2]; }   // mirrored: walk the source region from its far edge
         if (mirror & NVN_COPY_FLAGS_MIRROR_Y_BIT) { p[1] += sr->height; p[3] = -p[3]; }
         p[4] = dr->xoffset; p[5] = dr->yoffset; p[6] = sw; p[7] = sh;
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+        id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) { if (@available(iOS 26.0, macOS 26.0, *)) rp_obj = [MTL4RenderPassDescriptor new]; }
+#endif
+        if (!rp_obj) rp_obj = [MTLRenderPassDescriptor new];
+        MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
         MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         int whole = !dr->xoffset && !dr->yoffset && (unsigned)dr->width == dw && (unsigned)dr->height == dh;   // the copy draws every pixel of the level (no blending, no discard): its old content is not loaded (Link's Awakening copies its scene this way every frame)
         a.texture = d; a.level = dl; a.slice = ds + dr->zoffset + z; a.loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
         id<MTLTexture> stv = scopy ? (z ? [s newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:MTLTextureType2D levels:NSMakeRange(sl, 1) slices:NSMakeRange(ss + sr->zoffset + z, 1)] : stv0) : nil;
         if (stv && stv != stv0) res_add(stv);
         if (stencil) { MTLRenderPassStencilAttachmentDescriptor *st = rp.stencilAttachment; st.texture = d; st.level = dl; st.slice = a.slice; st.loadAction = scopy ? (whole ? MTLLoadActionDontCare : MTLLoadActionLoad) : MTLLoadActionClear; st.clearStencil = 0; st.storeAction = MTLStoreActionStore; }
-        ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
+        ser_gate(); id en = enc_r_begin(rp_obj);
         if (depth) [en setDepthStencilState:scopy ? dss_s : dss];
-        [en setArgumentTable:at atStages:MTLRenderStageFragment];
-        [at setTexture:sv.gpuResourceID atIndex:0]; if (stv) [at setTexture:stv.gpuResourceID atIndex:1]; [at setSamplerState:samp[!!linear && !depth].gpuResourceID atIndex:0]; [at setAddress:pb.gpuAddress + po atIndex:0];
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && at) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                [(id<MTL4RenderCommandEncoder>)en setArgumentTable:(id<MTL4ArgumentTable>)at atStages:MTLRenderStageFragment];
+                [(id<MTL4ArgumentTable>)at setTexture:sv.gpuResourceID atIndex:0];
+                if (stv) [(id<MTL4ArgumentTable>)at setTexture:stv.gpuResourceID atIndex:1];
+                [(id<MTL4ArgumentTable>)at setSamplerState:samp[!!linear && !depth].gpuResourceID atIndex:0];
+                [(id<MTL4ArgumentTable>)at setAddress:pb.gpuAddress + po atIndex:0];
+            }
+        }
+#endif
         if ([en respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
             id<MTLRenderCommandEncoder> ren = (id<MTLRenderCommandEncoder>)en;
             [ren setFragmentTexture:sv atIndex:0];
@@ -14300,15 +14812,21 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
 // bound pools when recorded, hle_nvn.c). As a texture copy, its own render pass per target after the pass in progress (the analyses treat it as one),
 // with the scissor and the channel mask; a float or unorm target only, and blending is not applied (a red line when it is on)
 static void draw_tex(const p_draw_tex *c) {
-    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff; static id<MTL4ArgumentTable> at; static int failed;
+    static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *pso; static id<MTLFunction> vf, ff; static id at; static int failed;
     if (failed || g_rc_skip || !R.has_rt) return;
     float dw = c->d.x1 - c->d.x0, dh = c->d.y1 - c->d.y0;
     if (dw == 0 || dh == 0) return;
     if (!pso) {
         NSError *e = nil; id<MTLLibrary> lib = host_lib("draw_tex", &e);
         vf = [lib newFunctionWithName:@"vs"]; ff = [lib newFunctionWithName:@"fs"];
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
-        if (!vf || !ff || !at) { failed = 1; MLOG("[RED] cannot create the pipeline for nvnCommandBufferDrawTexture: %s", e.localizedDescription.UTF8String); return; }
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount = 1; ad.maxSamplerStateBindCount = 1; ad.maxBufferBindCount = 1; at = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]);
+            }
+        }
+#endif
+        if (!vf || !ff || (!g_mtl3 && !at)) { failed = 1; MLOG("[RED] cannot create the pipeline for nvnCommandBufferDrawTexture: %s", e.localizedDescription.UTF8String); return; }
         pso = [NSMutableDictionary dictionary];
     }
     os_unfair_lock_lock(&g_rmu);
@@ -14344,11 +14862,25 @@ static void draw_tex(const p_draw_tex *c) {
         float *q = (float *)((uint8_t *)pb.contents + po);
         q[0] = c->d.x0; q[1] = c->d.y0; q[2] = (c->s.x1 - c->s.x0) / dw; q[3] = (c->s.y1 - c->s.y0) / dh;
         q[4] = c->s.x0; q[5] = c->s.y0; q[6] = (float)t.width; q[7] = (float)t.height;
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new]; MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[0];
+        id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) { if (@available(iOS 26.0, macOS 26.0, *)) rp_obj = [MTL4RenderPassDescriptor new]; }
+#endif
+        if (!rp_obj) rp_obj = [MTLRenderPassDescriptor new];
+        MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
+        MTLRenderPassColorAttachmentDescriptor *a = rp.colorAttachments[0];
         a.texture = d; a.level = lv; a.slice = sl; a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStore;
-        ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
-        [en setArgumentTable:at atStages:MTLRenderStageFragment];
-        [at setTexture:t.gpuResourceID atIndex:0]; [at setSamplerState:ss.gpuResourceID atIndex:0]; [at setAddress:pb.gpuAddress + po atIndex:0];
+        ser_gate(); id en = enc_r_begin(rp_obj);
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3 && at) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                [(id<MTL4RenderCommandEncoder>)en setArgumentTable:(id<MTL4ArgumentTable>)at atStages:MTLRenderStageFragment];
+                [(id<MTL4ArgumentTable>)at setTexture:t.gpuResourceID atIndex:0];
+                [(id<MTL4ArgumentTable>)at setSamplerState:ss.gpuResourceID atIndex:0];
+                [(id<MTL4ArgumentTable>)at setAddress:pb.gpuAddress + po atIndex:0];
+            }
+        }
+#endif
         if ([en respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
             id<MTLRenderCommandEncoder> ren = (id<MTLRenderCommandEncoder>)en;
             [ren setFragmentTexture:t atIndex:0];
@@ -14453,14 +14985,23 @@ static void copy_t2t(const p_copy_t2t *c) {
             return;
         }
         rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+        id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) {
+            if (@available(iOS 26.0, macOS 26.0, *)) {
+                rp_obj = [MTL4RenderPassDescriptor new];
+            }
+        }
+#endif
+        if (!rp_obj) rp_obj = [MTLRenderPassDescriptor renderPassDescriptor];
+        MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
         MTLPixelFormat pf = s.pixelFormat;
         int depth = pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float_Stencil8;
         MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : rp.colorAttachments[0];
         a.texture = s; a.level = sl; a.slice = sz0; a.resolveTexture = d; a.resolveLevel = dl; a.resolveSlice = dz0;
         a.loadAction = MTLLoadActionLoad; a.storeAction = MTLStoreActionStoreAndMultisampleResolve;
         if (depth) rp.depthAttachment.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
-        ser_gate(); enc_r_end(enc_r_begin(rp));
+        ser_gate(); enc_r_end(enc_r_begin(rp_obj));
         return;
     }
     PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
@@ -14509,7 +15050,7 @@ static void copy_t2t(const p_copy_t2t *c) {
                  c->flags, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat, s3, d3);
         return;
     }
-    id<MTL4ComputeCommandEncoder> b = blit();
+    id b = blit();
     if (s3)
         enc_b_copy_texture(b, s, 0, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, c->sr.zoffset), MTLSizeMake(c->sr.width, c->sr.height, nz), d, 0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, c->dr.zoffset));
     else
@@ -14538,30 +15079,37 @@ static void copy_t2t(const p_copy_t2t *c) {
 // vectors at the input's size, inverted depth, with 0x40 for its DLSSAutoExposure). Where MetalFX takes no scaler for the formats, or a depth or motion texture is missing, the input is scaled
 // bilinearly into the output with a red line: the frame stays whole, without the temporal gain
 enum { DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
-typedef struct { uint64_t net; id<MTL4FXTemporalScaler> sc; NSUInteger key[9]; int fresh; } dlss_scaler;
+typedef struct { uint64_t net; id sc; NSUInteger key[9]; int fresh; } dlss_scaler;
 static dlss_scaler g_dlss[4];
-static id<MTL4Compiler> g_dlss_comp;
+static id g_dlss_comp;
 static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLTexture> dep, id<MTLTexture> mot, id<MTLTexture> out, NSUInteger iw, NSUInteger ih) {
-    NSUInteger key[9] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, iw, ih, out.width, out.height, c->flags};
-    dlss_scaler *e = NULL, *spare = NULL;
-    for (int i = 0; i < 4 && !e; i++) { if (g_dlss[i].net == c->net) e = &g_dlss[i]; else if (!g_dlss[i].net && !spare) spare = &g_dlss[i]; }
-    if (!e) { e = spare ? spare : &g_dlss[0]; e->net = c->net; e->sc = nil; memset(e->key, 0, sizeof e->key); }
-    if (!memcmp(e->key, key, sizeof key)) return e->sc ? e : NULL;
-    memcpy(e->key, key, sizeof key); e->sc = nil; e->fresh = 1;
-    NSError *err = nil;
-    if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
-    float scale = (float)out.width / (float)iw;
-    MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
-    d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
-    d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = out.width; d.outputHeight = out.height;
-    d.autoExposureEnabled = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
-    d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = scale; d.inputContentMaxScale = scale;
-    e->sc = g_dlss_comp && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev] ? [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp] : nil;
-    if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat,
-                     (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height);
-    else MLOG("DLSS: MetalFX temporal scaler %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu", (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height,
-              (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat);
-    return e->sc ? e : NULL;
+#if DM_HAVE_MTL4_SDK
+    if (g_mtl3) return NULL;
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        NSUInteger key[9] = {col.pixelFormat, dep.pixelFormat, mot.pixelFormat, out.pixelFormat, iw, ih, out.width, out.height, c->flags};
+        dlss_scaler *e = NULL, *spare = NULL;
+        for (int i = 0; i < 4 && !e; i++) { if (g_dlss[i].net == c->net) e = &g_dlss[i]; else if (!g_dlss[i].net && !spare) spare = &g_dlss[i]; }
+        if (!e) { e = spare ? spare : &g_dlss[0]; e->net = c->net; e->sc = nil; memset(e->key, 0, sizeof e->key); }
+        if (!memcmp(e->key, key, sizeof key)) return e->sc ? e : NULL;
+        memcpy(e->key, key, sizeof key); e->sc = nil; e->fresh = 1;
+        NSError *err = nil;
+        if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+        float scale = (float)out.width / (float)iw;
+        MTLFXTemporalScalerDescriptor *d = [MTLFXTemporalScalerDescriptor new];
+        d.colorTextureFormat = col.pixelFormat; d.depthTextureFormat = dep.pixelFormat; d.motionTextureFormat = mot.pixelFormat; d.outputTextureFormat = out.pixelFormat;
+        d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = out.width; d.outputHeight = out.height;
+        d.autoExposureEnabled = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
+        d.inputContentPropertiesEnabled = YES; d.inputContentMinScale = scale; d.inputContentMaxScale = scale;
+        e->sc = g_dlss_comp && [MTLFXTemporalScalerDescriptor supportsMetal4FX:g_dev] ? [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp] : nil;
+        if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat,
+                         (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height);
+        else MLOG("DLSS: MetalFX temporal scaler %lux%lu → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu", (unsigned long)iw, (unsigned long)ih, (unsigned long)out.width, (unsigned long)out.height,
+                  (unsigned long)col.pixelFormat, (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat);
+        return e->sc ? e : NULL;
+    }
+#endif
+    (void)c; (void)col; (void)dep; (void)mot; (void)out; (void)iw; (void)ih;
+    return NULL;
 }
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
@@ -14578,41 +15126,45 @@ static void dlss_eval(const p_dlss *c) {
         if (!copy_t2t_draw(col, out, 0, 0, 0, 0, &sr, &dr, 1, 0)) { static int once; if (!once++) MLOG("[RED] DLSS: the bilinear stand-in could not draw format %lu into format %lu", (unsigned long)col.pixelFormat, (unsigned long)out.pixelFormat); }
         return;
     }
-    id<MTL4FXTemporalScaler> sc = e->sc;
-    if ((col.usage & sc.colorTextureUsage) != sc.colorTextureUsage) col = tex_upgrade(c->tex[DLSS_COLOR], col, sc.colorTextureUsage, col.pixelFormat);
-    if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) dep = tex_upgrade(c->tex[DLSS_DEPTH], dep, sc.depthTextureUsage, dep.pixelFormat);
-    if ((mot.usage & sc.motionTextureUsage) != sc.motionTextureUsage) mot = tex_upgrade(c->tex[DLSS_MOTION], mot, sc.motionTextureUsage, mot.pixelFormat);
-    if ((out.usage & sc.outputTextureUsage) != sc.outputTextureUsage) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, sc.outputTextureUsage, out.pixelFormat);
-    id<MTLTexture> expo = c->tex[DLSS_EXPOSURE] ? tex_mtl(c->tex[DLSS_EXPOSURE]) : nil;
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // a usage upgrade copies through it
-    ubd_land_compute();
-    id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];   // the scaler's encoders come after the frame's work so far: MetalFX opens encoders of its own, which take no barrier
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-    [ce endEncoding];
-    if (@available(macOS 27.0, iOS 27.0, *)) {} else if (c->base[DLSS_COLOR][0] || c->base[DLSS_COLOR][1] || c->base[DLSS_DEPTH][0] || c->base[DLSS_DEPTH][1] || c->base[DLSS_MOTION][0] || c->base[DLSS_MOTION][1] || c->base[DLSS_OUTPUT][0] || c->base[DLSS_OUTPUT][1]) {
-        static int once; if (!once++) MLOG("[RED] DLSS: rectangles away from the origin need macOS / iOS 27's MetalFX; taken from the origin");
-    }
-    const p_dlss a = *c; const int reset = c->reset || e->fresh; e->fresh = 0;
-    // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
-    // evaluation through the same scaler may already have been recorded
-    rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
-        sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo;
-        sc.inputContentWidth = iw; sc.inputContentHeight = ih;
-        if (@available(macOS 27.0, iOS 27.0, *)) {   // the rectangles' corners: all at the origin on the game seen, so an older system loses nothing there
-            sc.colorContentOffsetX = (NSUInteger)a.base[DLSS_COLOR][0]; sc.colorContentOffsetY = (NSUInteger)a.base[DLSS_COLOR][1];
-            sc.depthContentOffsetX = (NSUInteger)a.base[DLSS_DEPTH][0]; sc.depthContentOffsetY = (NSUInteger)a.base[DLSS_DEPTH][1];
-            sc.motionContentOffsetX = (NSUInteger)a.base[DLSS_MOTION][0]; sc.motionContentOffsetY = (NSUInteger)a.base[DLSS_MOTION][1];
-            sc.outputOffsetX = (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = (NSUInteger)a.base[DLSS_OUTPUT][1];
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4FXTemporalScaler> sc = (id<MTL4FXTemporalScaler>)e->sc;
+        if ((col.usage & sc.colorTextureUsage) != sc.colorTextureUsage) col = tex_upgrade(c->tex[DLSS_COLOR], col, sc.colorTextureUsage, col.pixelFormat);
+        if ((dep.usage & sc.depthTextureUsage) != sc.depthTextureUsage) dep = tex_upgrade(c->tex[DLSS_DEPTH], dep, sc.depthTextureUsage, dep.pixelFormat);
+        if ((mot.usage & sc.motionTextureUsage) != sc.motionTextureUsage) mot = tex_upgrade(c->tex[DLSS_MOTION], mot, sc.motionTextureUsage, mot.pixelFormat);
+        if ((out.usage & sc.outputTextureUsage) != sc.outputTextureUsage) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, sc.outputTextureUsage, out.pixelFormat);
+        id<MTLTexture> expo = c->tex[DLSS_EXPOSURE] ? tex_mtl(c->tex[DLSS_EXPOSURE]) : nil;
+        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // a usage upgrade copies through it
+        ubd_land_compute();
+        id<MTL4ComputeCommandEncoder> ce = [(id<MTL4CommandBuffer>)g_cb computeCommandEncoder];   // the scaler's encoders come after the frame's work so far: MetalFX opens encoders of its own, which take no barrier
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce endEncoding];
+        if (@available(macOS 27.0, iOS 27.0, *)) {} else if (c->base[DLSS_COLOR][0] || c->base[DLSS_COLOR][1] || c->base[DLSS_DEPTH][0] || c->base[DLSS_DEPTH][1] || c->base[DLSS_MOTION][0] || c->base[DLSS_MOTION][1] || c->base[DLSS_OUTPUT][0] || c->base[DLSS_OUTPUT][1]) {
+            static int once; if (!once++) MLOG("[RED] DLSS: rectangles away from the origin need macOS / iOS 27's MetalFX; taken from the origin");
         }
-        sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
-        sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
-        sc.preExposure = a.pre_exposure;
-        sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
-        sc.reset = reset;
-        [sc encodeToCommandBuffer:cb];
-    });
-    if (c->tex[DLSS_BIAS]) { static int once; if (!once++) MLOG("[RED] DLSS: the game's bias mask (a reactive mask for MetalFX) is not passed on"); }
+        const p_dlss a = *c; const int reset = c->reset || e->fresh; e->fresh = 0;
+        // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
+        // evaluation through the same scaler may already have been recorded
+        rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
+            sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo;
+            sc.inputContentWidth = iw; sc.inputContentHeight = ih;
+            if (@available(macOS 27.0, iOS 27.0, *)) {   // the rectangles' corners: all at the origin on the game seen, so an older system loses nothing there
+                sc.colorContentOffsetX = (NSUInteger)a.base[DLSS_COLOR][0]; sc.colorContentOffsetY = (NSUInteger)a.base[DLSS_COLOR][1];
+                sc.depthContentOffsetX = (NSUInteger)a.base[DLSS_DEPTH][0]; sc.depthContentOffsetY = (NSUInteger)a.base[DLSS_DEPTH][1];
+                sc.motionContentOffsetX = (NSUInteger)a.base[DLSS_MOTION][0]; sc.motionContentOffsetY = (NSUInteger)a.base[DLSS_MOTION][1];
+                sc.outputOffsetX = (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = (NSUInteger)a.base[DLSS_OUTPUT][1];
+            }
+            sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
+            sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
+            sc.preExposure = a.pre_exposure;
+            sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
+            sc.reset = reset;
+            [sc encodeToCommandBuffer:cb];
+        });
+        if (c->tex[DLSS_BIAS]) { static int once; if (!once++) MLOG("[RED] DLSS: the game's bias mask (a reactive mask for MetalFX) is not passed on"); }
+    }
+#endif
 }
 
 // The colour channels a Metal format has, as a channel write mask: a clear whose mask covers them all writes every texel whole (FINAL FANTASY TACTICS - The Ivalice Chronicles clears an
@@ -14663,8 +15215,13 @@ static void clear_tex(const p_clear_tex *c) {
     }
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     for (int z = 0; z < nz; z++) {
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
-        MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : stencil ? rp.stencilAttachment : rp.colorAttachments[0];
+        id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) { if (@available(iOS 26.0, macOS 26.0, *)) rp_obj = [MTL4RenderPassDescriptor new]; }
+#endif
+        if (!rp_obj) rp_obj = [MTLRenderPassDescriptor new];
+        MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
+        MTLRenderPassAttachmentDescriptor *a = depth ? (MTLRenderPassAttachmentDescriptor *)rp.depthAttachment : stencil ? (MTLRenderPassAttachmentDescriptor *)rp.stencilAttachment : (MTLRenderPassAttachmentDescriptor *)rp.colorAttachments[0];
         a.texture = t; a.level = lv; a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
         if (is3d) a.depthPlane = c->r.zoffset + z; else a.slice = l0 + c->r.zoffset + z;
         if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
@@ -14740,23 +15297,23 @@ static void sub_cut(void) {
     uint32_t k = g_seg++; seg_clk *sc = NULL;   // reports encoded so far keep this segment's GPU times (seg_ts)
     if (seg_ts()) { if (!g_sclk) { g_sclk = calloc(1, sizeof *g_sclk); atomic_store(&g_sclk->refs, 1); } sc = g_sclk; atomic_fetch_add(&sc->refs, 1); }
     cbs_list *cbs = cbs_take(); uint64_t cbs_fence = g_fence + 1;
-    MTL4CommitOptions *o = [MTL4CommitOptions new];
+    id o = dm_commit_opts_new();
     atomic_fetch_add(&g_seg_inflight, 1);
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> cb) {
+    dm_commit_opts_add(o, ^(NSError *error, double gpuStart, double gpuEnd) {
         atomic_fetch_sub(&g_seg_inflight, 1);
-        gpu_tag_done(f, cb.GPUStartTime, cb.GPUEndTime);
-        if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(cb.GPUStartTime)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(cb.GPUEndTime)); } seg_clk_put(sc); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); static int k; if (k++ < 8) MLOG("[RED] segment command buffer execution error: %s", cb.error.description.UTF8String); res_top_once(cb.error); }
-        char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, cb.error, where);
-        gpu_lost_check(cb.error, "segment");
-    }];
+        gpu_tag_done(f, gpuStart, gpuEnd);
+        if (sc) { if (k < SEG_CLK_N) { atomic_store(&sc->t[k][0], gpu_s_guest_ns(gpuStart)); atomic_store(&sc->t[k][1], gpu_s_guest_ns(gpuEnd)); } seg_clk_put(sc); }
+        if (error) { atomic_store(&g_last_commit_error, 1); static int ek; if (ek++ < 8) MLOG("[RED] segment command buffer execution error: %s", error.description.UTF8String); res_top_once(error); }
+        char where[64]; snprintf(where, sizeof where, "fence %llu, segment %u", (unsigned long long)cbs_fence, k); cbs_feedback(cbs, error, where);
+        gpu_lost_check(error, "segment");
+    });
     gmem_commit_patch();
     res_commit();
-    [g_cb endCommandBuffer];
+    cb_end(g_cb);
     rec_commit(g_cb, o);
     if (rec_on()) rec_publish();   // the segment reaches the encode thread now, not when its block of records fills
     g_cb = rec_cb_new();
-    [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
+    cb_begin(g_cb, g_alloc4[g_alloc_cur]);   // one allocator encodes several command buffers in sequence; it is reset only once its fence (the last segment) has passed, when a later submission starts
     g_cut_draw0 = g_stat_draw;
     if (!g_cuts++) MLOG("segmented submission: first segment submitted at frame %llu pass %llu", (unsigned long long)f, (unsigned long long)g_stat_pass);
 }
@@ -14816,20 +15373,44 @@ static int clr_scissor(MTLScissorRect *sc) {   // the clear's scissor in the ope
     if (x1 <= x0 || y1 <= y0) return 0;
     *sc = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
 }
-static void clr_tri(id<MTL4RenderCommandEncoder> en, id<MTLRenderPipelineState> ps, id<MTLDepthStencilState> ds, MTLScissorRect sc, const uint32_t val[4], float z, uint32_t sref, NSUInteger tw, NSUInteger th) {
-    static id<MTL4ArgumentTable> vt, ft;
-    if (!ft) { NSError *e = nil; MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1;
-        vt = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]); ft = vt ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
-        if (!ft) { vt = nil; static int n; if (!n++) MLOG("[RED] cannot create the clear-triangle argument table: %s; this clear is skipped", e.localizedDescription.UTF8String); return; } }
+static void clr_tri(id en, id<MTLRenderPipelineState> ps, id<MTLDepthStencilState> ds, MTLScissorRect sc, const uint32_t val[4], float z, uint32_t sref, NSUInteger tw, NSUInteger th) {
+    static id vt, ft;
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && !ft) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            NSError *e = nil; MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1;
+            vt = rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]); ft = vt ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
+            if (!ft) { vt = nil; static int n; if (!n++) MLOG("[RED] cannot create the clear-triangle argument table: %s; this clear is skipped", e.localizedDescription.UTF8String); return; }
+        }
+    }
+#endif
     id<MTLBuffer> b; size_t o = arena_alloc(32, &b); uint8_t *p = (uint8_t *)b.contents + o; memcpy(p, val, 16); memcpy(p + 16, &z, 4);   // colour at 0, depth at 16
-    [ft setAddress:b.gpuAddress + o atIndex:0]; [vt setAddress:b.gpuAddress + o + 16 atIndex:0];
-    [en setArgumentTable:vt atStages:MTLRenderStageVertex]; [en setArgumentTable:ft atStages:MTLRenderStageFragment];
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3 && ft) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [(id<MTL4ArgumentTable>)ft setAddress:b.gpuAddress + o atIndex:0]; [(id<MTL4ArgumentTable>)vt setAddress:b.gpuAddress + o + 16 atIndex:0];
+            [(id<MTL4RenderCommandEncoder>)en setArgumentTable:(id<MTL4ArgumentTable>)vt atStages:MTLRenderStageVertex];
+            [(id<MTL4RenderCommandEncoder>)en setArgumentTable:(id<MTL4ArgumentTable>)ft atStages:MTLRenderStageFragment];
+        }
+    } else
+#endif
+    {
+        if ([en respondsToSelector:@selector(setVertexBuffer:offset:atIndex:)]) [(id<MTLRenderCommandEncoder>)en setVertexBuffer:b offset:o + 16 atIndex:0];
+        if ([en respondsToSelector:@selector(setFragmentBuffer:offset:atIndex:)]) [(id<MTLRenderCommandEncoder>)en setFragmentBuffer:b offset:o atIndex:0];
+    }
     enc_r_pso(en, ps); g_enc_pso = nil; enc_r_dss(en, ds); g_enc_dss = nil;   // the next draw sets its own again
     if (g_enc_vis) { enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0); g_enc_vis = 0; }   // not counted by an occlusion query; the next counted draw turns counting back on
     enc_r_viewport(en, (MTLViewport){0, 0, (double)tw, (double)th, 0, 1}); enc_r_scissor(en, sc);
     enc_r_cull(en, MTLCullModeNone); enc_r_fill(en, MTLTriangleFillModeFill); enc_r_depth_bias(en, 0, 0, 0); enc_r_depth_clip(en, YES); enc_r_stencil_ref(en, sref, sref); g_ed.ok = 0;
     enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3);
-    [en setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [en setArgumentTable:g_ft atStages:MTLRenderStageFragment];
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [(id<MTL4RenderCommandEncoder>)en setArgumentTable:g_vt atStages:MTLRenderStageVertex];
+            [(id<MTL4RenderCommandEncoder>)en setArgumentTable:g_ft atStages:MTLRenderStageFragment];
+        }
+    }
+#endif
 }
 static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_clear_tex *c) {
     int mask = c->mask & mtl_pf_chmask(t.pixelFormat); if (!mask) return;
@@ -14850,12 +15431,17 @@ static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_cl
     }
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     for (int z = 0, nz = c->r.depth ? c->r.depth : 1; z < nz; z++) {
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+        id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+        if (!g_mtl3) { if (@available(iOS 26.0, macOS 26.0, *)) rp_obj = [MTL4RenderPassDescriptor new]; }
+#endif
+        if (!rp_obj) rp_obj = [MTLRenderPassDescriptor new];
+        MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
         rp.colorAttachments[0].texture = t; rp.colorAttachments[0].level = lv;
         if (t.textureType == MTLTextureType3D) rp.colorAttachments[0].depthPlane = c->r.zoffset + z;
         else rp.colorAttachments[0].slice = l0 + c->r.zoffset + z;
         rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-        ser_gate(); id<MTL4RenderCommandEncoder> en = enc_r_begin(rp);
+        ser_gate(); id en = enc_r_begin(rp_obj);
         clr_tri(en, ps, ds, (MTLScissorRect){x0,y0,x1-x0,y1-y0}, v, 0, 0, w, h); enc_r_end(en);
     }
 }
@@ -14868,7 +15454,7 @@ static uint64_t g_clr_tri[2];   // clears drawn as a triangle: colour, depth / s
 static void clear_color_tri(const p_clear_color *c) {
     int slot = c->index, mask = c->mask & 0xf;
     if (!mask || slot < 0 || slot >= 8 || slot >= R.rt.n || !R.rt.color[slot]) return;
-    id<MTL4RenderCommandEncoder> en = rp_begin();   // a clear outside a pass opens it as a draw would (pending clears land first)
+    id en = rp_begin();   // a clear outside a pass opens it as a draw would (pending clears land first)
     if (en && !g_pass.cfmt[slot] && g_enc_mode) { rp_end(); en = rp_begin(); }   // opened without this attachment (clear-only / TBDR modes): reopen with all of them
     if (!en) return;
     int at = slot;
@@ -14895,7 +15481,7 @@ static void clear_color_tri(const p_clear_color *c) {
 static void clear_ds_tri(const p_clear_ds *c) {
     unsigned want_s = (unsigned)c->stencil_mask & 0xff;
     if (!c->depth_mask && !want_s) return;
-    id<MTL4RenderCommandEncoder> en = rp_begin();
+    id en = rp_begin();
     if (en && g_enc_mode && ((c->depth_mask && !g_pass.hd) || (want_s && !g_pass.hs))) { rp_end(); en = rp_begin(); }   // opened without the depth or stencil plane (TBDR lookahead): reopen with all attachments
     if (!en) return;
     int dw = c->depth_mask && g_pass.hd; unsigned sm = g_pass.hs ? want_s : 0;
@@ -14924,7 +15510,7 @@ void mtl_exec(const uint8_t *p) {
         if (trace) PD("o cmd=%p pass=%llu op=%u size=%u", p, g_stat_pass, (unsigned)h.op, (unsigned)h.size);
         // Diagnostic DM_NVN_ALLOCPROF=1: growth of the GPU allocated size is charged to the previous operation's type (rough: allocations on other threads are counted too); the memory report line appends the top 4
         allocprof_level();
-        if (g_allocprof == 2) { static int prev = -1; uint64_t now = g_alloc4[g_alloc_cur].allocatedSize; if (prev >= 0 && prev < 64 && now > g_cm_last) g_cm_op[prev] += now - g_cm_last; g_cm_last = now; prev = (int)h.op; if (h.op < 64) g_cm_opn[h.op]++; }
+        if (g_allocprof == 2) { static int prev = -1; uint64_t now = dm_alloc_size(g_alloc4[g_alloc_cur]); if (prev >= 0 && prev < 64 && now > g_cm_last) g_cm_op[prev] += now - g_cm_last; g_cm_last = now; prev = (int)h.op; if (h.op < 64) g_cm_opn[h.op]++; }
         if (g_allocprof) { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         if (g_hoist_n && hoist_take(p)) { if (g_fz.active && p == g_fz.rt2_op) { g_fz.phase = 2; g_rt_merged = 0; PD("F %llu merged pass enters the later pass's draws", g_stat_pass); } p += h.size; continue; }   // A pure-clear render pass already executed early / the start of a later pass already merged in   // Entering the later pass: the same-target continuation of the earlier pass ends here; the later pass reading the earlier pass's attachment is proven to be same-pixel by fz_p2_draw, and is no longer split by the continuation rule
         const void *a = p + 8;
@@ -15225,7 +15811,8 @@ static void td_layer_count(id<MTLTexture> t, NSUInteger lv) { if (t && (t.textur
 static void td_dump(void);
 // DM_NVN_TEXDUMP=size=WxH:path instead picks the frame by content: the first frame that opens a render pass whose first color attachment level is WxH (for one-off work whose frame differs between runs)
 static unsigned g_td_w, g_td_h;
-void td_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
+void td_note(id pd_in, NSUInteger nc) {
+    MTLRenderPassDescriptor *pd = (MTLRenderPassDescriptor *)pd_in;
     if (g_td_frame == -2) { const char *e = getenv("DM_NVN_TEXDUMP"), *c = e ? strchr(e, ':') : NULL; g_td_frame = c ? atol(e) : -1; g_td_path = c ? c + 1 : NULL; g_td_list = [NSMutableArray array];
         if (c && !strncmp(e, "size=", 5) && sscanf(e + 5, "%ux%u", &g_td_w, &g_td_h) == 2) g_td_frame = LONG_MAX;
         if (c && !strncmp(e, "layers=", 7)) { g_td_layers = atoi(e + 7); g_td_frame = (long)atomic_load(&g_cur_frame); } }
@@ -15368,7 +15955,8 @@ static void td_dump(void) {
 // (the same target is often cleared and reused within a frame, so the end-of-frame state cannot reflect the output of intermediate passes); saved as <TEXDUMP path with %d = 0>_s<in-frame index>_<serial>_<level>.png
 static int g_ts_idx[64], g_ts_n = -1, g_ts_on; static uint64_t g_ts_first, g_ts_curf = ~0ull;
 static __strong id<MTLTexture> g_ts_att[8]; static uint64_t g_ts_ser[8]; static NSUInteger g_ts_lv[8]; static int g_ts_na;
-void ts_note(MTL4RenderPassDescriptor *pd, NSUInteger nc) {
+void ts_note(id pd_in, NSUInteger nc) {
+    MTLRenderPassDescriptor *pd = (MTLRenderPassDescriptor *)pd_in;
     if (g_ts_n < 0) { g_ts_n = 0; const char *e = getenv("DM_NVN_TEXSNAP");
         for (const char *q = e; q && *q && g_ts_n < 64; q = strchr(q, ',') ? strchr(q, ',') + 1 : q + strlen(q)) g_ts_idx[g_ts_n++] = atoi(q); }
     g_ts_on = 0; if (!g_ts_n || g_td_frame < 0 || g_td_done) return;
@@ -15523,7 +16111,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
 // Replacing those textures waits for earlier presents; throttle replacement during resizing, and keep standard scaling for refused sizes. Offscreen captures own separate state.
 #define FX_REMAKE_PRESENTS 30
 typedef struct {
-    id<MTL4FXSpatialScaler> sc;
+    id sc;
     id<MTLTexture> in, out;
     id<MTLTexture> in_pool[3], out_pool[3];
     id<MTLFence> fence[3];
@@ -15532,7 +16120,7 @@ typedef struct {
     NSUInteger refused[6];
 } fx_state;
 static fx_state g_fx_present;   // only the present thread encodes or replaces the scaler
-static id<MTL4Compiler> g_fx_comp;
+static id g_fx_comp;
 static int g_fx_mode = -1;   // 1 = metalfx, 0 = off
 static int fx_mode(void) {
     if (g_fx_mode >= 0) return g_fx_mode;
@@ -15540,7 +16128,13 @@ static int fx_mode(void) {
     if (e && (!strcmp(e, "metalfx") || !strcmp(e, "1"))) v = 1;
     else if (e && (!strcmp(e, "off") || !strcmp(e, "0"))) v = 0;
     else if (e && *e) MLOG("[RED] DM_PRESENT_UPSCALE=%s: metalfx or off; keeping %s", e, v ? "metalfx" : "off");
-    if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
+    int sup = 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_mtl3 && g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) sup = 1;
+    }
+#endif
+    if (v && !sup) { MLOG("present upscaling: this GPU has no Metal 4 MetalFX spatial scaler; the present scales bilinearly"); v = 0; }
     MLOG("present upscaling (DM_PRESENT_UPSCALE): %s", v ? "metalfx, MetalFX's spatial scaler where the picture is shown larger than the game renders it" : "off, bilinear");
     return g_fx_mode = v;
 }
@@ -15551,89 +16145,95 @@ static int fx_wanted(MTLViewport vp, NSUInteger cw, NSUInteger ch) {
 }
 // Encodes the upscale of the rectangle r of raw into cb (see above); returns the scaled picture, which the present pass draws 1:1 into vp, or nil (the bilinear pass).
 // remake_wait: fx is the present thread's, whose textures presents still on the GPU may read: a new scaler waits for them and for FX_REMAKE_PRESENTS presents since the last
-static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, int slot) {
+static id<MTLTexture> fx_encode(fx_state *fx, id cb, id<MTLTexture> raw, const NSUInteger r[4], MTLViewport vp, MTLPixelFormat out_pf, int remake_wait, int slot) {
     NSUInteger cw = r[2], ch = r[3], ow = (NSUInteger)vp.width, oh = (NSUInteger)vp.height;
     if (fx_mode() != 1 || !fx_wanted(vp, cw, ch)) return nil;
-    id<MTLTexture> ref_in = fx->in_pool[0] ? fx->in_pool[0] : fx->in;
-    id<MTLTexture> ref_out = fx->out_pool[0] ? fx->out_pool[0] : fx->out;
-    if (!fx->sc || !ref_in || !ref_out || ref_in.width != cw || ref_in.height != ch || ref_in.pixelFormat != raw.pixelFormat || ref_out.width != ow || ref_out.height != oh || ref_out.pixelFormat != out_pf) {
-        NSUInteger key[6] = {cw, ch, raw.pixelFormat, ow, oh, out_pf};
-        if (!memcmp(key, fx->refused, sizeof key)) return nil;
-        if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
-        if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
-        for (int i = 0; i < 3; i++) {
-            if (fx->in_pool[i]) { res_remove(fx->in_pool[i]); fx->in_pool[i] = nil; }
-            if (fx->out_pool[i]) { res_remove(fx->out_pool[i]); fx->out_pool[i] = nil; }
-            fx->fence[i] = nil;
-        }
-        if (fx->in && fx->in != fx->in_pool[0]) { res_remove(fx->in); }
-        if (fx->out && fx->out != fx->out_pool[0]) { res_remove(fx->out); }
-        fx->in = nil; fx->out = nil;
-        fx->sc = nil;
-        uint64_t t0 = now_ns(); NSError *e = nil;
-        if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
-        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
-        d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = cw; d.inputHeight = ch; d.outputWidth = ow; d.outputHeight = oh;
-        d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
-        id<MTL4FXSpatialScaler> sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:g_fx_comp] : nil;
-        fx->made_at = g_present_n; fx->made++;
-        if (!sc) { memcpy(fx->refused, key, sizeof key);
-            MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)cw, (unsigned long)ch, (unsigned long)raw.pixelFormat,
-                 (unsigned long)ow, (unsigned long)oh, (unsigned long)out_pf, g_fx_comp ? "" : " (no Metal 4 compiler)"); return nil; }
-        MTLTextureDescriptor *td_in = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat width:cw height:ch mipmapped:NO];
-        td_in.storageMode = MTLStorageModePrivate; td_in.usage = sc.colorTextureUsage | MTLTextureUsageShaderRead;
-        MTLTextureDescriptor *td_out = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_pf width:ow height:oh mipmapped:NO];
-        td_out.storageMode = MTLStorageModePrivate; td_out.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
-        BOOL all_ok = YES;
-        for (int i = 0; i < 3; i++) {
-            fx->in_pool[i] = [g_dev newTextureWithDescriptor:td_in];
-            fx->out_pool[i] = [g_dev newTextureWithDescriptor:td_out];
-            fx->fence[i] = [g_dev newFence];
-            if (!fx->in_pool[i] || !fx->out_pool[i] || !fx->fence[i]) { all_ok = NO; break; }
-            fx->in_pool[i].label = [NSString stringWithFormat:@"present upscale input %d", i];
-            fx->out_pool[i].label = [NSString stringWithFormat:@"present upscale output %d", i];
-            res_add(fx->in_pool[i]); res_add(fx->out_pool[i]);
-        }
-        if (!all_ok) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTLTexture> ref_in = fx->in_pool[0] ? fx->in_pool[0] : fx->in;
+        id<MTLTexture> ref_out = fx->out_pool[0] ? fx->out_pool[0] : fx->out;
+        if (!fx->sc || !ref_in || !ref_out || ref_in.width != cw || ref_in.height != ch || ref_in.pixelFormat != raw.pixelFormat || ref_out.width != ow || ref_out.height != oh || ref_out.pixelFormat != out_pf) {
+            NSUInteger key[6] = {cw, ch, raw.pixelFormat, ow, oh, out_pf};
+            if (!memcmp(key, fx->refused, sizeof key)) return nil;
+            if (remake_wait && fx->made && g_present_n < fx->made_at + FX_REMAKE_PRESENTS) return nil;
+            if (remake_wait) { pthread_mutex_lock(&g_pq_mu); while (g_pq_inflight) pthread_cond_wait(&g_pq_cv, &g_pq_mu); pthread_mutex_unlock(&g_pq_mu); }
             for (int i = 0; i < 3; i++) {
                 if (fx->in_pool[i]) { res_remove(fx->in_pool[i]); fx->in_pool[i] = nil; }
                 if (fx->out_pool[i]) { res_remove(fx->out_pool[i]); fx->out_pool[i] = nil; }
                 fx->fence[i] = nil;
             }
+            if (fx->in && fx->in != fx->in_pool[0]) { res_remove(fx->in); }
+            if (fx->out && fx->out != fx->out_pool[0]) { res_remove(fx->out); }
             fx->in = nil; fx->out = nil;
-            memcpy(fx->refused, key, sizeof key);
-            MLOG("[RED] present upscaling: cannot create the scaler's textures (%lux%lu, %lux%lu)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh);
-            return nil;
+            fx->sc = nil;
+            uint64_t t0 = now_ns(); NSError *e = nil;
+            if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&e];
+            MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+            d.colorTextureFormat = raw.pixelFormat; d.outputTextureFormat = out_pf; d.inputWidth = cw; d.inputHeight = ch; d.outputWidth = ow; d.outputHeight = oh;
+            d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+            id<MTL4FXSpatialScaler> sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:(id<MTL4Compiler>)g_fx_comp] : nil;
+            fx->made_at = g_present_n; fx->made++;
+            if (!sc) { memcpy(fx->refused, key, sizeof key);
+                MLOG("present upscaling: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu%s; this size is scaled bilinearly", (unsigned long)cw, (unsigned long)ch, (unsigned long)raw.pixelFormat,
+                     (unsigned long)ow, (unsigned long)oh, (unsigned long)out_pf, g_fx_comp ? "" : " (no Metal 4 compiler)"); return nil; }
+            MTLTextureDescriptor *td_in = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:raw.pixelFormat width:cw height:ch mipmapped:NO];
+            td_in.storageMode = MTLStorageModePrivate; td_in.usage = sc.colorTextureUsage | MTLTextureUsageShaderRead;
+            MTLTextureDescriptor *td_out = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_pf width:ow height:oh mipmapped:NO];
+            td_out.storageMode = MTLStorageModePrivate; td_out.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
+            BOOL all_ok = YES;
+            for (int i = 0; i < 3; i++) {
+                fx->in_pool[i] = [g_dev newTextureWithDescriptor:td_in];
+                fx->out_pool[i] = [g_dev newTextureWithDescriptor:td_out];
+                fx->fence[i] = [g_dev newFence];
+                if (!fx->in_pool[i] || !fx->out_pool[i] || !fx->fence[i]) { all_ok = NO; break; }
+                fx->in_pool[i].label = [NSString stringWithFormat:@"present upscale input %d", i];
+                fx->out_pool[i].label = [NSString stringWithFormat:@"present upscale output %d", i];
+                res_add(fx->in_pool[i]); res_add(fx->out_pool[i]);
+            }
+            if (!all_ok) {
+                for (int i = 0; i < 3; i++) {
+                    if (fx->in_pool[i]) { res_remove(fx->in_pool[i]); fx->in_pool[i] = nil; }
+                    if (fx->out_pool[i]) { res_remove(fx->out_pool[i]); fx->out_pool[i] = nil; }
+                    fx->fence[i] = nil;
+                }
+                fx->in = nil; fx->out = nil;
+                memcpy(fx->refused, key, sizeof key);
+                MLOG("[RED] present upscaling: cannot create the scaler's textures (%lux%lu, %lux%lu)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh);
+                return nil;
+            }
+            res_commit();
+            fx->sc = sc;
+            fx->in = fx->in_pool[0];
+            fx->out = fx->out_pool[0];
+            MLOG("present upscaling: MetalFX spatial scaler %lux%lu → %lux%lu (format %lu → %lu, scaler #%d, triple-buffered, made in %.1f ms)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh,
+                 (unsigned long)raw.pixelFormat, (unsigned long)out_pf, fx->made, (now_ns() - t0) / 1e6);
         }
-        res_commit();
-        fx->sc = sc;
-        fx->in = fx->in_pool[0];
-        fx->out = fx->out_pool[0];
-        MLOG("present upscaling: MetalFX spatial scaler %lux%lu → %lux%lu (format %lu → %lu, scaler #%d, triple-buffered, made in %.1f ms)", (unsigned long)cw, (unsigned long)ch, (unsigned long)ow, (unsigned long)oh,
-             (unsigned long)raw.pixelFormat, (unsigned long)out_pf, fx->made, (now_ns() - t0) / 1e6);
-    }
-    int slot_i = (slot >= 0 && slot < 3) ? slot : 0;
-    id<MTLTexture> in_tex = fx->in_pool[slot_i] ? fx->in_pool[slot_i] : fx->in;
-    id<MTLTexture> out_tex = fx->out_pool[slot_i] ? fx->out_pool[slot_i] : fx->out;
-    id<MTLFence> fence = fx->fence[slot_i];
+        int slot_i = (slot >= 0 && slot < 3) ? slot : 0;
+        id<MTLTexture> in_tex = fx->in_pool[slot_i] ? fx->in_pool[slot_i] : fx->in;
+        id<MTLTexture> out_tex = fx->out_pool[slot_i] ? fx->out_pool[slot_i] : fx->out;
+        id<MTLFence> fence = fx->fence[slot_i];
 
-    id ce = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];   // after the frame's work
-    [ce copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(cw, ch, 1) toTexture:in_tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    if (fence && [ce respondsToSelector:@selector(updateFence:)]) {
-        [ce updateFence:fence];
+        id ce = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];   // after the frame's work
+        [ce copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(r[0], r[1], 0) sourceSize:MTLSizeMake(cw, ch, 1) toTexture:in_tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        if (fence && [ce respondsToSelector:@selector(updateFence:)]) {
+            [ce updateFence:fence];
+        }
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the scaler's encoders come after the copy
+        [ce endEncoding];
+        id<MTL4FXSpatialScaler> sc = (id<MTL4FXSpatialScaler>)fx->sc;
+        if (fence && [sc respondsToSelector:@selector(setFence:)]) {
+            sc.fence = fence;
+        }
+        sc.colorTexture = in_tex;
+        sc.inputContentWidth = cw;
+        sc.inputContentHeight = ch;
+        sc.outputTexture = out_tex;
+        [sc encodeToCommandBuffer:(id<MTL4CommandBuffer>)cb];
+        return out_tex;
     }
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the scaler's encoders come after the copy
-    [ce endEncoding];
-    if (fence && [fx->sc respondsToSelector:@selector(setFence:)]) {
-        fx->sc.fence = fence;
-    }
-    fx->sc.colorTexture = in_tex;
-    fx->sc.inputContentWidth = cw;
-    fx->sc.inputContentHeight = ch;
-    fx->sc.outputTexture = out_tex;
-    [fx->sc encodeToCommandBuffer:cb];
-    return out_tex;
+#endif
+    return nil;
 }
 // ---------- A game's own upscaler drawn by MetalFX (DM_UPSCALER) ----------
 // Donkey Kong Bananza upscales its frame with agl's NDSR network: one compute dispatch (agl_ndsr.pck, 24 variants; Splatoon Raiders ships 20) reading the scene colour (texture slot 0, R11G11B10F; see up_mfx_color)
@@ -15646,7 +16246,7 @@ static id<MTLTexture> fx_encode(fx_state *fx, id<MTL4CommandBuffer> cb, id<MTLTe
 // the checks below refuse runs the game's shader. The look changes (Apple's scaler instead of the game's network), so it is the player's choice; DM_UPSCALER=game (the default)
 // keeps the network. Found with the iPhone port's NDSR replacement (PR #1073), which decoded the rectangles. The network's own cost on the GPU is the translator's
 // LDSM / MOVM shuffles, open in docs/reference/shaders.md (Ampere HMMA through simdgroup_matrix)
-typedef struct { id<MTL4FXSpatialScaler> sc; id<MTLTexture> in, out, read; NSUInteger key[5]; int refused; } up_mfx_scaler;   // key: input w, h, output w, h, sRGB input; in: the RGBA16F input; out: the output (RGBA16F, or RGBA8Unorm for sRGB input); read: what the game's image is drawn from (out, or its sRGB view)
+typedef struct { id sc; id<MTLTexture> in, out, read; NSUInteger key[5]; int refused; } up_mfx_scaler;   // key: input w, h, output w, h, sRGB input; in: the RGBA16F input; out: the output (RGBA16F, or RGBA8Unorm for sRGB input); read: what the game's image is drawn from (out, or its sRGB view)
 enum { UP_MFX_SCALERS = 4 };
 static up_mfx_scaler g_up_mfx[UP_MFX_SCALERS]; static int g_up_mfx_next;
 static uint64_t g_up_mfx_n, g_up_mfx_kept;   // dispatches drawn by MetalFX, dispatches of a named shader left to it
@@ -15656,7 +16256,13 @@ static int up_mfx_on(void) {
     if (v >= 0) return v;
     const char *e = getenv("DM_UPSCALER"); v = e && !strcmp(e, "metalfx");
     if (e && *e && strcmp(e, "metalfx") && strcmp(e, "game")) MLOG("[RED] DM_UPSCALER=%s: metalfx or game; keeping the game's", e);
-    if (v && !(g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev])) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; }
+    int sup = 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_mtl3 && g_q4 && [MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) sup = 1;
+    }
+#endif
+    if (v && !sup) { MLOG("upscaler: this GPU has no Metal 4 MetalFX spatial scaler; the game's own upscaler draws"); v = 0; }
     if (v) MLOG("upscaler (DM_UPSCALER): metalfx, the game's upscaler shaders (%d, from the shader map) are drawn by MetalFX's spatial scaler", DM_GAME_UPSCALER_N);
     return v;
 }
@@ -15699,32 +16305,37 @@ static int up_mfx_wanted(NvShader *cs) {
     return cs->up_mfx == 1;
 }
 static up_mfx_scaler *up_mfx_scaler_for(NSUInteger iw, NSUInteger ih, NSUInteger ow, NSUInteger oh, int srgb) {
-    NSUInteger key[5] = {iw, ih, ow, oh, (NSUInteger)srgb};
-    for (int i = 0; i < UP_MFX_SCALERS; i++) if (!memcmp(g_up_mfx[i].key, key, sizeof key)) return g_up_mfx[i].refused ? NULL : &g_up_mfx[i];
-    up_mfx_scaler *e = &g_up_mfx[g_up_mfx_next++ % UP_MFX_SCALERS];   // dynamic resolution moves the input: a few sizes stay made
-    if (e->read && e->read != e->out) { res_remove(e->read); defer_obj_release(e->read); }
-    if (e->in) { res_remove(e->in); defer_obj_release(e->in); } if (e->out) { res_remove(e->out); defer_obj_release(e->out); }   // a recorded scale still holds them
-    *e = (up_mfx_scaler){.key = {iw, ih, ow, oh, (NSUInteger)srgb}, .refused = 1};
-    NSError *err = nil; uint64_t t0 = now_ns();
-    if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
-    MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
-    MTLPixelFormat of = srgb ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;   // sRGB input's result stays encoded, in 0-1 as the network clamps it, and an sRGB view of it decodes it for the draw into the game's image
-    d.colorTextureFormat = MTLPixelFormatRGBA16Float; d.outputTextureFormat = of; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
-    d.colorProcessingMode = srgb ? MTLFXSpatialScalerColorProcessingModePerceptual : MTLFXSpatialScalerColorProcessingModeHDR;
-    id<MTL4FXSpatialScaler> sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:g_fx_comp] : nil;
-    id<MTLTexture> in = nil, out = nil, read = nil;
-    if (sc) {
-        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:iw height:ih mipmapped:NO];
-        td.storageMode = MTLStorageModePrivate; td.usage = sc.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; in = [g_dev newTextureWithDescriptor:td];
-        td.pixelFormat = of; td.width = ow; td.height = oh; td.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead | (srgb ? MTLTextureUsagePixelFormatView : 0); out = [g_dev newTextureWithDescriptor:td];
-        read = srgb ? [out newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB] : out;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        NSUInteger key[5] = {iw, ih, ow, oh, (NSUInteger)srgb};
+        for (int i = 0; i < UP_MFX_SCALERS; i++) if (!memcmp(g_up_mfx[i].key, key, sizeof key)) return g_up_mfx[i].refused ? NULL : &g_up_mfx[i];
+        up_mfx_scaler *e = &g_up_mfx[g_up_mfx_next++ % UP_MFX_SCALERS];   // dynamic resolution moves the input: a few sizes stay made
+        if (e->read && e->read != e->out) { res_remove(e->read); defer_obj_release(e->read); }
+        if (e->in) { res_remove(e->in); defer_obj_release(e->in); } if (e->out) { res_remove(e->out); defer_obj_release(e->out); }   // a recorded scale still holds them
+        *e = (up_mfx_scaler){.key = {iw, ih, ow, oh, (NSUInteger)srgb}, .refused = 1};
+        NSError *err = nil; uint64_t t0 = now_ns();
+        if (!g_fx_comp) g_fx_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&err];
+        MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
+        MTLPixelFormat of = srgb ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatRGBA16Float;   // sRGB input's result stays encoded, in 0-1 as the network clamps it, and an sRGB view of it decodes it for the draw into the game's image
+        d.colorTextureFormat = MTLPixelFormatRGBA16Float; d.outputTextureFormat = of; d.inputWidth = iw; d.inputHeight = ih; d.outputWidth = ow; d.outputHeight = oh;
+        d.colorProcessingMode = srgb ? MTLFXSpatialScalerColorProcessingModePerceptual : MTLFXSpatialScalerColorProcessingModeHDR;
+        id<MTL4FXSpatialScaler> sc = g_fx_comp ? [d newSpatialScalerWithDevice:g_dev compiler:(id<MTL4Compiler>)g_fx_comp] : nil;
+        id<MTLTexture> in = nil, out = nil, read = nil;
+        if (sc) {
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:iw height:ih mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate; td.usage = sc.colorTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; in = [g_dev newTextureWithDescriptor:td];
+            td.pixelFormat = of; td.width = ow; td.height = oh; td.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead | (srgb ? MTLTextureUsagePixelFormatView : 0); out = [g_dev newTextureWithDescriptor:td];
+            read = srgb ? [out newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB] : out;
+        }
+        MLOG("%supscaler: MetalFX spatial scaler (%s) %lux%lu → %lux%lu%s, %.1f ms", sc && in && read ? "" : "[RED] ", srgb ? "perceptual" : "HDR", (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
+             sc && in && read ? "" : ": MetalFX made none; the game's upscaler draws this size", (now_ns() - t0) / 1e6);
+        if (!sc || !in || !read) return NULL;
+        in.label = @"upscaler input"; out.label = @"upscaler output"; res_add(in); res_add(out); if (read != out) res_add(read); res_commit();
+        e->sc = sc; e->in = in; e->out = out; e->read = read; e->refused = 0;
+        return e;
     }
-    MLOG("%supscaler: MetalFX spatial scaler (%s) %lux%lu → %lux%lu%s, %.1f ms", sc && in && read ? "" : "[RED] ", srgb ? "perceptual" : "HDR", (unsigned long)iw, (unsigned long)ih, (unsigned long)ow, (unsigned long)oh,
-         sc && in && read ? "" : ": MetalFX made none; the game's upscaler draws this size", (now_ns() - t0) / 1e6);
-    if (!sc || !in || !read) return NULL;
-    in.label = @"upscaler input"; out.label = @"upscaler output"; res_add(in); res_add(out); if (read != out) res_add(read); res_commit();
-    e->sc = sc; e->in = in; e->out = out; e->read = read; e->refused = 0;
-    return e;
+#endif
+    return NULL;
 }
 // A rectangle of the push constants (origin, inclusive last texel relative to it) inside a w x h texture
 static int up_mfx_rect(const uint32_t v[4], NSUInteger w, NSUInteger h, NVNcopyRegion *r) {
@@ -15756,68 +16367,92 @@ static int up_mfx_encode(NvShader *cs) {
         orr.width < ir.width || orr.height < ir.height || (orr.width == ir.width && orr.height == ir.height)) { g_up_mfx_kept++; return 0; }
     int srgb = cs->up_color == UP_COLOR_SRGB;
     up_mfx_scaler *e = up_mfx_scaler_for((NSUInteger)ir.width, (NSUInteger)ir.height, (NSUInteger)orr.width, (NSUInteger)orr.height, srgb); if (!e) { g_up_mfx_kept++; return 0; }
-    id<MTL4FXSpatialScaler> sc = e->sc;
-    // Straight in and out when MetalFX can take the game's textures as they are; through the scaler's own textures otherwise
-    int direct = !srgb && (NSUInteger)ir.width == in.width && (NSUInteger)ir.height == in.height && out.storageMode == MTLStorageModePrivate &&
-                 in.pixelFormat == MTLPixelFormatRGBA16Float && out.pixelFormat == MTLPixelFormatRGBA16Float && !ir.xoffset && !ir.yoffset && !orr.xoffset && !orr.yoffset && (NSUInteger)orr.width == out.width &&
-                 (NSUInteger)orr.height == out.height && (in.usage & sc.colorTextureUsage) == sc.colorTextureUsage && (out.usage & sc.outputTextureUsage) == sc.outputTextureUsage;
-    if (!direct && !(out.usage & MTLTextureUsageRenderTarget)) { g_up_mfx_kept++; return 0; }
-    zskip_del(dout.serial);
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    ubd_land_compute();
-    NVNcopyRegion at0 = {0, 0, 0, ir.width, ir.height, 1}, at0o = {0, 0, 0, orr.width, orr.height, 1};
-    id<MTLTexture> color = direct ? in : e->in, result = direct ? out : e->out;
-    if (!direct && !copy_t2t_draw(in, color, 0, 0, 0, 0, &ir, &at0, 0, 0)) { g_up_mfx_kept++; return 0; }   // into RGBA16F at the origin (a nearest draw: same size)
-    id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];   // as dlss_eval: MetalFX opens encoders of its own, which take no barrier
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-    [ce endEncoding];
-    NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
-    rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs (iOS's default)
-        sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
-        [sc encodeToCommandBuffer:cb];
-    });
-    g_last_end_relaxed = 0;   // the next pass waits for the scaler whole (enc_r_begin_pass)
-    if (!direct && !copy_t2t_draw(e->read, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
-        args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4FXSpatialScaler> sc = (id<MTL4FXSpatialScaler>)e->sc;
+        // Straight in and out when MetalFX can take the game's textures as they are; through the scaler's own textures otherwise
+        int direct = !srgb && (NSUInteger)ir.width == in.width && (NSUInteger)ir.height == in.height && out.storageMode == MTLStorageModePrivate &&
+                     in.pixelFormat == MTLPixelFormatRGBA16Float && out.pixelFormat == MTLPixelFormatRGBA16Float && !ir.xoffset && !ir.yoffset && !orr.xoffset && !orr.yoffset && (NSUInteger)orr.width == out.width &&
+                     (NSUInteger)orr.height == out.height && (in.usage & sc.colorTextureUsage) == sc.colorTextureUsage && (out.usage & sc.outputTextureUsage) == sc.outputTextureUsage;
+        if (!direct && !(out.usage & MTLTextureUsageRenderTarget)) { g_up_mfx_kept++; return 0; }
+        zskip_del(dout.serial);
+        rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        ubd_land_compute();
+        NVNcopyRegion at0 = {0, 0, 0, ir.width, ir.height, 1}, at0o = {0, 0, 0, orr.width, orr.height, 1};
+        id<MTLTexture> color = direct ? in : e->in, result = direct ? out : e->out;
+        if (!direct && !copy_t2t_draw(in, color, 0, 0, 0, 0, &ir, &at0, 0, 0)) { g_up_mfx_kept++; return 0; }   // into RGBA16F at the origin (a nearest draw: same size)
+        id<MTL4ComputeCommandEncoder> ce = [g_cb computeCommandEncoder];   // as dlss_eval: MetalFX opens encoders of its own, which take no barrier
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+        [ce endEncoding];
+        NSUInteger cw = (NSUInteger)ir.width, ch = (NSUInteger)ir.height;
+        rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // the real command buffer, on the encoding thread when it runs (iOS's default)
+            sc.colorTexture = color; sc.outputTexture = result; sc.inputContentWidth = cw; sc.inputContentHeight = ch;
+            [sc encodeToCommandBuffer:cb];
+        });
+        g_last_end_relaxed = 0;   // the next pass waits for the scaler whole (enc_r_begin_pass)
+        if (!direct && !copy_t2t_draw(e->read, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
+            args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
+        }
+        args_dirty_all();
+        if (!g_up_mfx_n++) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu) → %dx%d at %d,%d of %lux%lu (format %lu)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
+                                (unsigned long)in.width, (unsigned long)in.height, (unsigned long)in.pixelFormat, orr.width, orr.height, orr.xoffset, orr.yoffset, (unsigned long)out.width, (unsigned long)out.height,
+                                (unsigned long)out.pixelFormat, direct ? ", straight" : srgb ? ", through RGBA16F, decoded from sRGB" : ", through RGBA16F");
+        return 1;
     }
-    args_dirty_all();
-    if (!g_up_mfx_n++) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu) → %dx%d at %d,%d of %lux%lu (format %lu)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
-                            (unsigned long)in.width, (unsigned long)in.height, (unsigned long)in.pixelFormat, orr.width, orr.height, orr.xoffset, orr.yoffset, (unsigned long)out.width, (unsigned long)out.height,
-                            (unsigned long)out.pixelFormat, direct ? ", straight" : srgb ? ", through RGBA16F, decoded from sRGB" : ", through RGBA16F");
-    return 1;
+#endif
+    g_up_mfx_kept++; return 0;
 }
 // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture) as present_encode draws it, through MetalFX first where fx_encode takes it
 // (fx: the scaler state to use, nil = bilinear). uvb: the pass's crop constants (one buffer per present allocator, written by the CPU)
-static int present_encode_m4_slot(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx, int slot) {
+static int present_encode_m4_slot(id cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx, int slot) {
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     present_pipeline(dst.pixelFormat);
     double dw = dst.width, dh = dst.height;
     MTLViewport vp = present_fit(src, dw, dh);
     id<MTLTexture> tex = present_raw_src(src), up = fx ? fx_encode(fx, cb, tex, r, vp, dst.pixelFormat, fx == &g_fx_present, slot) : nil;
     if (up) { tex = up; r[0] = r[1] = 0; r[2] = up.width; r[3] = up.height; }   // the scaled picture, the viewport's size: drawn 1:1
-    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+    id rp_obj = nil;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_mtl3) rp_obj = [MTL4RenderPassDescriptor new];
+    }
+#endif
+    if (!rp_obj) rp_obj = [MTLRenderPassDescriptor renderPassDescriptor];
+    MTLRenderPassDescriptor *rp = (MTLRenderPassDescriptor *)rp_obj;
     rp.colorAttachments[0].texture = dst;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
-    id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
-    if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
-    [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+    id en = [cb renderCommandEncoderWithDescriptor:rp_obj];
+    if (!en) { MLOG("[RED] failed to create the present render encoder"); return 0; }
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_mtl3) {
+            [(id<MTL4RenderCommandEncoder>)en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+        }
+    }
+#endif
     int slot_i = (slot >= 0 && slot < 3) ? slot : 0;
     if (up && fx && fx->fence[slot_i]) {
         if ([en respondsToSelector:@selector(waitForFence:beforeStages:)]) {
             [(id<MTLRenderCommandEncoder>)en waitForFence:fx->fence[slot_i] beforeStages:MTLRenderStageVertex | MTLRenderStageFragment];
         }
     }
-    [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
-    [g_present_args setTexture:tex.gpuResourceID atIndex:0];
-    [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
     float *uv = uvb.contents; NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     uv[0] = (float)cx / tw; uv[1] = (float)cy / th; uv[2] = (float)cw / tw; uv[3] = (float)ch / th;
     uv[4] = (cx + 0.5f) / tw; uv[5] = (cy + 0.5f) / th; uv[6] = (cx + cw - 0.5f) / tw; uv[7] = (cy + ch - 0.5f) / th;
     if (atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) { uv[1] += uv[3]; uv[3] = -uv[3]; }   // lower-left origin: the window image is stored bottom-up
-    [g_present_args setAddress:uvb.gpuAddress atIndex:0];
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (!g_mtl3) {
+            [(id<MTL4RenderCommandEncoder>)en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
+            [g_present_args setTexture:tex.gpuResourceID atIndex:0];
+            [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+            [g_present_args setAddress:uvb.gpuAddress atIndex:0];
+        }
+    }
+#endif
     if ([en respondsToSelector:@selector(setFragmentTexture:atIndex:)]) {
         id<MTLRenderCommandEncoder> ren = (id<MTLRenderCommandEncoder>)en;
         [ren setFragmentTexture:tex atIndex:0];
@@ -15829,46 +16464,66 @@ static int present_encode_m4_slot(id<MTL4CommandBuffer> cb, id<MTLTexture> src, 
     m4_end(en);
     return up ? PRESENT_METALFX : PRESENT_STANDARD;
 }
-static inline int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
+static inline int present_encode_m4(id cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
     return present_encode_m4_slot(cb, src, dst, crop, uvb, fx, 0);
 }
 // The present's picture drawn into an offscreen texture (out: private, render target) the way present_now draws it into the drawable, MetalFX included, on the Metal 4 queue;
 // returns whether it was submitted. Completion reports the encoding kind, or PRESENT_FAILED on a GPU error. Resources remain resident and retained until GPU completion.
 static int present_offscreen_m4(id<MTLTexture> src, const int crop[4], id<MTLTexture> out, void (^done)(int)) {
-    id<MTL4CommandAllocator> al = [g_dev newCommandAllocator]; id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
-    id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
-    if (!al || !cb || !uvb) { MLOG("[RED] offscreen present: no command allocator or buffer"); return 0; }
-    id<MTLTexture> raw = present_raw_src(src);
-    fx_state fx = {0};
-    res_add(out); res_add(uvb); res_commit();
-    [cb beginCommandBufferWithAllocator:al];
-    int kind = present_encode_m4(cb, raw, out, crop, uvb, &fx);
-    [cb endCommandBuffer];
-    if (!kind) {
-        res_remove(out); res_remove(uvb);
-        for (int i = 0; i < 3; i++) {
-            if (fx.in_pool[i]) res_remove(fx.in_pool[i]);
-            if (fx.out_pool[i]) res_remove(fx.out_pool[i]);
-        }
-        if (fx.in && fx.in != fx.in_pool[0]) res_remove(fx.in);
-        if (fx.out && fx.out != fx.out_pool[0]) res_remove(fx.out);
-        return 0;
+    if (g_mtl3) {
+        id<MTLCommandBuffer> cb = q_cb();
+        id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
+        if (!cb || !uvb) { MLOG("[RED] offscreen present: no command buffer or buffer"); return 0; }
+        id<MTLTexture> raw = present_raw_src(src);
+        int kind = present_encode_m4(cb, raw, out, crop, uvb, NULL);
+        if (!kind) return 0;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            (void)uvb; (void)raw;
+            if (c.error) { MLOG("[RED] offscreen present: %s", c.error.description.UTF8String); gpu_lost_check(c.error, "offscreen present"); }
+            done(c.error ? PRESENT_FAILED : kind);
+        }];
+        [cb commit];
+        return 1;
     }
-    MTL4CommitOptions *options = [MTL4CommitOptions new];
-    [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
-        res_remove(out); res_remove(uvb);
-        for (int i = 0; i < 3; i++) {
-            if (fx.in_pool[i]) res_remove(fx.in_pool[i]);
-            if (fx.out_pool[i]) res_remove(fx.out_pool[i]);
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        id<MTL4CommandAllocator> al = [g_dev newCommandAllocator]; id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
+        id<MTLBuffer> uvb = [g_dev newBufferWithLength:sizeof(float) * 8 options:MTLResourceStorageModeShared];
+        if (!al || !cb || !uvb) { MLOG("[RED] offscreen present: no command allocator or buffer"); return 0; }
+        id<MTLTexture> raw = present_raw_src(src);
+        fx_state fx = {0};
+        res_add(out); res_add(uvb); res_commit();
+        [cb beginCommandBufferWithAllocator:al];
+        int kind = present_encode_m4(cb, raw, out, crop, uvb, &fx);
+        [cb endCommandBuffer];
+        if (!kind) {
+            res_remove(out); res_remove(uvb);
+            for (int i = 0; i < 3; i++) {
+                if (fx.in_pool[i]) res_remove(fx.in_pool[i]);
+                if (fx.out_pool[i]) res_remove(fx.out_pool[i]);
+            }
+            if (fx.in && fx.in != fx.in_pool[0]) res_remove(fx.in);
+            if (fx.out && fx.out != fx.out_pool[0]) res_remove(fx.out);
+            return 0;
         }
-        if (fx.in && fx.in != fx.in_pool[0]) res_remove(fx.in);
-        if (fx.out && fx.out != fx.out_pool[0]) res_remove(fx.out);
-        if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "offscreen present"); }
-        done(f.error ? PRESENT_FAILED : kind);
-    }];
-    [g_q4 commit:&cb count:1 options:options];
-    return 1;
+        MTL4CommitOptions *options = [MTL4CommitOptions new];
+        [options addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+            (void)al; (void)cb; (void)raw; (void)fx.sc;   // keep the Metal 4 commands, source view and scaler alive too
+            res_remove(out); res_remove(uvb);
+            for (int i = 0; i < 3; i++) {
+                if (fx.in_pool[i]) res_remove(fx.in_pool[i]);
+                if (fx.out_pool[i]) res_remove(fx.out_pool[i]);
+            }
+            if (fx.in && fx.in != fx.in_pool[0]) res_remove(fx.in);
+            if (fx.out && fx.out != fx.out_pool[0]) res_remove(fx.out);
+            if (f.error) { MLOG("[RED] offscreen present: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "offscreen present"); }
+            done(f.error ? PRESENT_FAILED : kind);
+        }];
+        [g_q4 commit:&cb count:1 options:options];
+        return 1;
+    }
+#endif
+    return 0;
 }
 // Diagnostic readback and tests wait for the same asynchronous capture used by whole-window screenshots. A timeout leaves cleanup with the GPU completion handler.
 static int present_offscreen_wait(id<MTLTexture> src, const int crop[4], id<MTLTexture> out) {
@@ -15949,8 +16604,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
     if (!layer) return 0;
     if (g_present_layer_resident != layer) {
-        id rset = [layer respondsToSelector:@selector(residencySet)] ? layer.residencySet : nil;
-        if (rset) [g_q4 addResidencySet:rset];
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            if (!g_mtl3 && g_q4) {
+                id rset = [layer respondsToSelector:@selector(residencySet)] ? layer.residencySet : nil;
+                if (rset) [g_q4 addResidencySet:rset];
+            }
+        }
+#endif
         g_present_layer_resident = layer;
     }
 #if TARGET_OS_OSX
@@ -15968,44 +16629,77 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
         while (g_present_alloc_done[alloc_i] < g_present_alloc_fence[alloc_i]) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
         pthread_mutex_unlock(&g_pq_mu);
     }
-    [g_present_alloc4[alloc_i] reset];
-    [g_q4 waitForDrawable:dr];
-    id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
-    if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
-        [(id<MTLCommandBuffer>)cb useResidencySet:g_res];
-    }
-    g_present_cb[alloc_i] = cb;
-    [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
-    int kind = present_encode_m4_slot(cb, src, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present, alloc_i);
-    if (!kind) { [cb endCommandBuffer]; [g_q4 signalDrawable:dr]; return 0; }
-    int fx_kind = kind == PRESENT_METALFX;
-    [cb endCommandBuffer];
+    if (g_mtl3) {
+        id<MTLCommandBuffer> cb = q_cb();
+        if (!cb) return 0;
+        int kind = present_encode_m4_slot(cb, src, dr.texture, crop, g_present_uv[alloc_i], NULL, alloc_i);
+        if (!kind) return 0;
 #if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
-    uint64_t pn = ticket;
-    [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
-        CFTimeInterval tt = d.presentedTime;
-        g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
-    }];
-    if (!supplied && target_ts > 0 && [cb respondsToSelector:@selector(presentDrawable:atTime:)]) {
-        [(id<MTLCommandBuffer>)cb presentDrawable:dr atTime:target_ts];
-    } else if (!supplied && [cb respondsToSelector:@selector(presentDrawable:afterMinimumDuration:)] && period > 0) {
-        [(id<MTLCommandBuffer>)cb presentDrawable:dr afterMinimumDuration:period];
-    } else if ([cb respondsToSelector:@selector(presentDrawable:)]) {
-        [(id<MTLCommandBuffer>)cb presentDrawable:dr];
-    }
+        uint64_t pn = ticket;
+        [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
+            CFTimeInterval tt = d.presentedTime;
+            g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
+        }];
+        if (!supplied && target_ts > 0) [cb presentDrawable:dr atTime:target_ts];
+        else if (!supplied && period > 0) [cb presentDrawable:dr afterMinimumDuration:period];
+        else [cb presentDrawable:dr];
+#else
+        [cb presentDrawable:dr];
 #endif
-    MTL4CommitOptions *o = [MTL4CommitOptions new];
-    [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
-        if (f.error) { MLOG("[RED] display command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "display"); }
-        pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv);
-        present_gpu_note(f.GPUEndTime - f.GPUStartTime, fx_kind); pthread_mutex_unlock(&g_pq_mu);
-    }];
-    id<MTL4CommandBuffer> buffers[] = {cb};
-    pthread_mutex_lock(&g_pq_mu);
-    g_present_alloc_fence[alloc_i] = ticket;
-    g_pq_inflight++;
-    pthread_mutex_unlock(&g_pq_mu);
-    [g_q4 commit:buffers count:1 options:o];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+            if (c.error) { MLOG("[RED] display command buffer error: %s", c.error.description.UTF8String); gpu_lost_check(c.error, "display"); }
+            pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv);
+            pthread_mutex_unlock(&g_pq_mu);
+        }];
+        pthread_mutex_lock(&g_pq_mu);
+        g_present_alloc_fence[alloc_i] = ticket;
+        g_pq_inflight++;
+        pthread_mutex_unlock(&g_pq_mu);
+        [cb commit];
+    } else {
+#if DM_HAVE_MTL4_SDK
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [g_present_alloc4[alloc_i] reset];
+            [g_q4 waitForDrawable:dr];
+            id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
+            if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
+                [(id<MTLCommandBuffer>)cb useResidencySet:g_res];
+            }
+            g_present_cb[alloc_i] = cb;
+            [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
+            int kind = present_encode_m4_slot(cb, src, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present, alloc_i);
+            if (!kind) { [cb endCommandBuffer]; [g_q4 signalDrawable:dr]; return 0; }
+            int fx_kind = kind == PRESENT_METALFX;
+            [cb endCommandBuffer];
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+            uint64_t pn = ticket;
+            [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
+                CFTimeInterval tt = d.presentedTime;
+                g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
+            }];
+            if (!supplied && target_ts > 0 && [cb respondsToSelector:@selector(presentDrawable:atTime:)]) {
+                [(id<MTLCommandBuffer>)cb presentDrawable:dr atTime:target_ts];
+            } else if (!supplied && [cb respondsToSelector:@selector(presentDrawable:afterMinimumDuration:)] && period > 0) {
+                [(id<MTLCommandBuffer>)cb presentDrawable:dr afterMinimumDuration:period];
+            } else if ([cb respondsToSelector:@selector(presentDrawable:)]) {
+                [(id<MTLCommandBuffer>)cb presentDrawable:dr];
+            }
+#endif
+            MTL4CommitOptions *o = [MTL4CommitOptions new];
+            [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) {
+                if (f.error) { MLOG("[RED] display command buffer error: %s", f.error.description.UTF8String); gpu_lost_check(f.error, "display"); }
+                pthread_mutex_lock(&g_pq_mu); if (ticket > g_pq_done) g_pq_done = ticket; if (ticket > g_present_alloc_done[alloc_i]) g_present_alloc_done[alloc_i] = ticket; g_pq_inflight--; pthread_cond_broadcast(&g_pq_cv);
+                present_gpu_note(f.GPUEndTime - f.GPUStartTime, fx_kind); pthread_mutex_unlock(&g_pq_mu);
+            }];
+            id<MTL4CommandBuffer> buffers[] = {cb};
+            pthread_mutex_lock(&g_pq_mu);
+            g_present_alloc_fence[alloc_i] = ticket;
+            g_pq_inflight++;
+            pthread_mutex_unlock(&g_pq_mu);
+            [g_q4 commit:buffers count:1 options:o];
+        }
+#endif
+    }
     if (target_ts > 0) {
         static double leads[300], e2e[300];   // e2e: game enqueue -> system-scheduled present (including the time waiting in the queue for the display-link callback), the full span of input latency that our side can read
         static uint64_t lead_n;
@@ -16021,7 +16715,13 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                  (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299]);
         }
     }
-    [g_q4 signalDrawable:dr];
+#if DM_HAVE_MTL4_SDK
+    if (!g_mtl3) {
+        if (@available(iOS 26.0, macOS 26.0, *)) {
+            [g_q4 signalDrawable:dr];
+        }
+    }
+#endif
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
     (void)period; [dr present];
 #elif !TARGET_OS_IPHONE
@@ -16056,8 +16756,10 @@ static uint64_t g_pq_in;
 static int present_now(const tex_t *, double, uint64_t, uint64_t, const int[4], id<CAMetalDrawable>, double);
 static double g_link_vperiod, g_link_vhalf;   // virtual ticks (link_range): seconds per counted tick (0 = every callback is a tick) and half a refresh of the screen
 
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 @interface NvMetalDisplayLinkDelegate : NSObject <CAMetalDisplayLinkDelegate>
 @end
+#endif
 
 // Fallback for the display link going silent while in the foreground (two smoke-test hangs before merge: the display link stopped calling back while the app was in the foreground, nobody takes the queued frames, and the game waits forever for its previous present to be processed before "acquiring the next swapchain texture"):
 // when mtl_present_wait has waited longer than STALL_NS and the display link has not called back for that long, drop the waiting frame and earlier queued frames as when entering the background (accounted as dropped frames) and let the game keep running; when the display link comes back things return to normal automatically.
@@ -16076,6 +16778,7 @@ static uint64_t g_rescue_back_at, g_rescue_back_ns = 3000000000ull, g_rescue_n;
 // but it is not counted as stuck and no failure is reported; the stall is measured from the later of "the most recent callback / the most recent activation" (A16 logs: 8–17 seconds inactive and 17 seconds in the background were both reported as "stuck in foreground")
 __attribute__((weak)) int dm_focus_now(void) { return 1; }   // The host's hle_oe.c provides the strong definition; when graphics unit tests do not link the host it is treated as always active
 __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 @implementation NvMetalDisplayLinkDelegate
 - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
     (void)link;
@@ -16133,8 +16836,12 @@ __attribute__((weak)) uint64_t dm_focus_in_since(void) { return 0; }
 @end
 
 static CAMetalDisplayLink *g_link; static CFRunLoopRef g_link_rl; static int g_link_started;
-static int g_link_owns_layer, g_classic_busy;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
 static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mode) && g_link != nil; }
+#else
+static int link_on(void) { return 0; }
+#endif
+static int g_link_owns_layer, g_classic_busy;   // Under g_pq_mu: nextDrawable throws while the layer has the display link object attached, so the present thread that takes its own drawable and the display link object are mutually exclusive
+static int g_link_mode = 1;   // Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
 // Screens whose refresh rate is not a multiple of the link's (144 or 165 Hz against 60 or 30): asked for 60 Hz, the system fires the link on every third refresh of a 165 Hz screen,
 // 55 Hz, and a game paced by the link runs at 55 fps (27.5 at 30). There the link runs at the screen's rate and only the refreshes nearest a steady clock of the wanted rate count as
 // ticks (g_link_vperiod, NvMetalDisplayLinkDelegate): 60 a second on average, each frame shown on the refreshes nearest its 1/60 s slot. DM_LINK_VTICK=0 keeps the system's choice.
@@ -16142,6 +16849,7 @@ static int link_on(void) { return g_dm_present_link && !atomic_load(&g_rescue_mo
 __attribute__((weak)) int front_screen_max_fps(void) { return 0; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) void front_screen_match(int fps) { (void)fps; }   // front_mac.m; graphics unit tests and iOS have none
 __attribute__((weak)) void front_picture_shape(int w, int h) { (void)w; (void)h; }   // front_mac.m, front_ios.m; graphics unit tests have none
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
 static CAFrameRateRange link_range(int mode) {
     static int on = -1; if (on < 0) { const char *e = getenv("DM_LINK_VTICK"); on = !(e && !strcmp(e, "0")); }
     int rate = mode == 3 ? 30 : mode == 2 ? 120 : 60, hz = on ? front_screen_max_fps() : 0;
@@ -16169,7 +16877,6 @@ static const char *link_latency_why(void) { return g_present_latency > 0 ? "DM_P
 // frames over 50 ms; 3-4 in a window, where the same link held 30.0). Why is open (docs/reference/frame-rate.md). The 60 Hz link paces the 30 through the present interval, as it
 // does interval-2 frames (two ticks per acquire, mtl_link_wait_tick; each frame held for its period, g_link_hold_until): 7 frames over 50 ms on the same walk
 static int link_30hz(void) { return !front_fullscreen() || front_screen_variable_refresh(); }
-static int g_link_mode = 1;   // Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
 static void *link_main(void *arg) {   // Display link thread: started when switching to display-link mode, exits when switching back to 0
     (void)arg;
     pthread_setname_np("nvn-present-link");
@@ -16221,6 +16928,9 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     applied = want;
     pthread_mutex_lock(&g_pq_mu); pthread_cond_broadcast(&g_pq_cv); pthread_mutex_unlock(&g_pq_mu);
 }
+#else
+static void link_sync(void) {}
+#endif
 // Before going to the background (mtl_drain): when the display link drives presents, frames queued but not yet presented can only be taken by the display-link callback, and in the background the system no longer calls back --
 // waiting as-is for "the present queue to empty" would wait forever, the enter-background callback would not return, and the system would kill the process (the process disappears within 22 seconds after switching to another App).
 // These frames will not be seen anyway: discard them directly (accounted as dropped frames) and only wait for the one present already submitted to the GPU to finish.
@@ -16298,8 +17008,8 @@ extern _Atomic uint64_t dm_present_ns;   // hle_thread.c (DM_HITCH_DUMP); the NV
 #define SNAP_MAX 4
 // old: the slot's texture before the presented size or format last changed, resident until the slot's next use (snap_take)
 static struct { id<MTLTexture> tex, old; uint64_t serial; _Atomic uint64_t ticket, ev; } g_snap[SNAP_MAX];
-static id<MTL4CommandAllocator> g_snap_alloc[SNAP_MAX]; static id<MTL4CommandBuffer> g_snap_cb[SNAP_MAX];
-static id<MTLResidencySet> g_snap_res; static uint64_t g_snap_v;
+static id g_snap_alloc[SNAP_MAX]; static id g_snap_cb[SNAP_MAX];
+static id g_snap_res; static uint64_t g_snap_v;
 static _Atomic uint64_t g_snap_next, g_snap_cmt;   // g_snap_cmt: the last copy the encode thread has committed (its g_snap_v)
 static int g_snap_n = 2;
 int mtl_snap_on(void) {
@@ -16315,7 +17025,7 @@ static void snap_drain(void) {
     // Display tickets may have been dropped during suspend, but their copies still belong to the Metal 4 queue.
     uint64_t v = g_snap_v; if (!v) return;
     snap_commit_wait(v);
-    if (![g_snap_ev waitUntilSignaledValue:v timeoutMS:10000]) MDIE("present snapshots: GPU did not drain within 10 s");
+    if (!dm_ev_wait_ms(g_snap_ev, v, 10000)) MDIE("present snapshots: GPU did not drain within 10 s");
 }
 uint64_t mtl_snap_acquire_wait(void) {
     if (!mtl_snap_on() || atomic_load(&g_present_discard)) return 0;
@@ -16326,74 +17036,81 @@ uint64_t mtl_snap_acquire_wait(void) {
     if (ev && !atomic_load(&g_present_discard) && g_snap_ev.signaledValue < ev) {
         blocked = 1;
         // On timeout present falls back to its original texture; the busy allocator is never reset.
-        if (![g_snap_ev waitUntilSignaledValue:ev timeoutMS:2000]) RED_ONCE(111, "present snapshots: the previous copy into a ring slot did not finish within 2 s");
+        if (!dm_ev_wait_ms(g_snap_ev, ev, 2000)) RED_ONCE(111, "present snapshots: the previous copy into a ring slot did not finish within 2 s");
     }
     if (ws_on()) ws_put(WS_SNAP, w0, blocked);
     return ws_t0() - w0;
 }
 // Copy the presented texture into the next ring slot; returns the slot's serial (0 = no snapshot: the game's texture is presented as before)
 static uint64_t snap_take(const tex_t *t) {
-    int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
-    pthread_mutex_lock(&g_pq_mu); int busy = atomic_load(&g_snap[k].ticket) > g_pq_done; pthread_mutex_unlock(&g_pq_mu);
-    uint64_t ev = atomic_load(&g_snap[k].ev);
-    if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
-    // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
-    // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
-    if (g_snap[k].old) { [g_snap_res removeAllocation:g_snap[k].old]; [g_snap_res commit]; g_snap[k].old = nil; }
-    id<MTLTexture> src = tex_mtl(t); if (!src) return 0;
-    // The copy reads the source before present_now runs, so it needs the same commit as present_now: a window texture presented before any submission has used it was made just
-    // now and is outside the committed residency set. DRAGON QUEST XI S presents three times before its first submission; on an A17 Pro the copy faulted silently (its command buffer
-    // has no error handler) and every later command buffer of the process was ignored (GitHub issue #626). A commit with nothing new costs nothing
-    res_commit();
-    if (!g_snap_ev) {
-        g_snap_ev = [g_dev newSharedEvent];
-        MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = SNAP_MAX; NSError *e = nil;
-        g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&e]; if (!g_snap_res) MDIE("present snapshots: no residency set: %s", e.localizedDescription.UTF8String);
-        [g_q4 addResidencySet:g_snap_res];
-        for (int i = 0; i < g_snap_n; i++) {
-            g_snap_alloc[i] = [g_dev newCommandAllocator]; g_snap_cb[i] = [g_dev newCommandBuffer];
-            if (!g_snap_alloc[i] || !g_snap_cb[i]) MDIE("present snapshots: no command allocator / buffer");
+    if (g_mtl3) return 0;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        int k = (int)(atomic_load(&g_snap_next) % (uint64_t)g_snap_n);
+        pthread_mutex_lock(&g_pq_mu); int busy = atomic_load(&g_snap[k].ticket) > g_pq_done; pthread_mutex_unlock(&g_pq_mu);
+        uint64_t ev = atomic_load(&g_snap[k].ev);
+        if (busy || (ev && g_snap_ev.signaledValue < ev)) return 0;
+        // The texture this slot held before it was last replaced: every present that read it had been committed when the replacing copy was (the busy check then), and the queue
+        // signals g_snap_ev only after all work committed before the signal, so those presents have run and it can leave the residency set
+        if (g_snap[k].old) { [(id<MTLResidencySet>)g_snap_res removeAllocation:g_snap[k].old]; [(id<MTLResidencySet>)g_snap_res commit]; g_snap[k].old = nil; }
+        id<MTLTexture> src = tex_mtl(t); if (!src) return 0;
+        // The copy reads the source before present_now runs, so it needs the same commit as present_now: a window texture presented before any submission has used it was made just
+        // now and is outside the committed residency set. DRAGON QUEST XI S presents three times before its first submission; on an A17 Pro the copy faulted silently (its command buffer
+        // has no error handler) and every later command buffer of the process was ignored (GitHub issue #626). A commit with nothing new costs nothing
+        res_commit();
+        if (!g_snap_ev) {
+            g_snap_ev = [g_dev newSharedEvent];
+            MTLResidencySetDescriptor *rd = [MTLResidencySetDescriptor new]; rd.initialCapacity = SNAP_MAX; NSError *e = nil;
+            g_snap_res = [g_dev newResidencySetWithDescriptor:rd error:&e]; if (!g_snap_res) MDIE("present snapshots: no residency set: %s", e.localizedDescription.UTF8String);
+            [g_q4 addResidencySet:g_snap_res];
+            for (int i = 0; i < g_snap_n; i++) {
+                g_snap_alloc[i] = [g_dev newCommandAllocator]; g_snap_cb[i] = [g_dev newCommandBuffer];
+                if (!g_snap_alloc[i] || !g_snap_cb[i]) MDIE("present snapshots: no command allocator / buffer");
+            }
         }
+        id<MTLTexture> dst = g_snap[k].tex;
+        if (!dst || dst.width != src.width || dst.height != src.height || dst.pixelFormat != src.pixelFormat) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
+            // The old texture stays resident (and referenced) until the slot's next use: the busy check above means its last present was committed, not that the GPU has run it,
+            // and a texture removed here was sampled outside the residency set by a display command buffer still queued
+            g_snap[k].old = dst;
+            dst = [g_dev newTextureWithDescriptor:d]; if (!dst) { RED_ONCE(112, "present snapshots: no texture"); return 0; }
+            [(id<MTLResidencySet>)g_snap_res addAllocation:dst]; [(id<MTLResidencySet>)g_snap_res commit];
+            if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
+            serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
+            MLOG("present snapshots: ring slot %d %lux%lu format %lu", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat);
+        }
+        [g_snap_alloc[k] reset];
+        id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
+        if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
+            [(id<MTLCommandBuffer>)cb useResidencySet:g_res];
+        }
+        g_snap_cb[k] = cb;
+        [cb beginCommandBufferWithAllocator:g_snap_alloc[k]];
+        id ce = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];   // after the frame's work and the slot's last blit to the screen
+        [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy
+        [ce endEncoding]; [cb endCommandBuffer];
+        uint64_t v = ++g_snap_v;
+        if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's work (see above)
+            if (on_sub_thread()) rec_publish();   // what the submitting thread recorded outside a submission goes first
+            rec_blk *b = rec_own_begin();
+            rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = 0; r->a[1] = rec_obj(cb);
+            r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_snap_ev); r->a[1] = v;
+            r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_snap_cmt; r->a[1] = v;
+            rec_own_push(b);
+        } else {
+            pthread_mutex_lock(&g_res_mu); [g_q4 commit:&cb count:1]; [g_q4 signalEvent:g_snap_ev value:v]; pthread_mutex_unlock(&g_res_mu);
+            atomic_store(&g_snap_cmt, v);
+        }
+        g_snap[k].ev = v;
+        return g_snap[k].serial;
     }
-    id<MTLTexture> dst = g_snap[k].tex;
-    if (!dst || dst.width != src.width || dst.height != src.height || dst.pixelFormat != src.pixelFormat) {
-        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
-        d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
-        // The old texture stays resident (and referenced) until the slot's next use: the busy check above means its last present was committed, not that the GPU has run it,
-        // and a texture removed here was sampled outside the residency set by a display command buffer still queued
-        g_snap[k].old = dst;
-        dst = [g_dev newTextureWithDescriptor:d]; if (!dst) { RED_ONCE(112, "present snapshots: no texture"); return 0; }
-        [g_snap_res addAllocation:dst]; [g_snap_res commit];
-        if (!g_snap[k].serial) { static _Atomic uint64_t n; g_snap[k].serial = (1ull << 61) + atomic_fetch_add(&n, 1) + 1; }
-        serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
-        MLOG("present snapshots: ring slot %d %lux%lu format %lu", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat);
-    }
-    [g_snap_alloc[k] reset];
-    id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
-    if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
-        [(id<MTLCommandBuffer>)cb useResidencySet:g_res];
-    }
-    g_snap_cb[k] = cb;
-    [cb beginCommandBufferWithAllocator:g_snap_alloc[k]];
-    id ce = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
-    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];   // after the frame's work and the slot's last blit to the screen
-    [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy
-    [ce endEncoding]; [cb endCommandBuffer];
-    uint64_t v = ++g_snap_v;
-    if (rec_on() && g_rb_started) {   // a block of the encode thread's queue, behind the frame's work (see above)
-        if (on_sub_thread()) rec_publish();   // what the submitting thread recorded outside a submission goes first
-        rec_blk *b = rec_own_begin();
-        rec_t *r = rec_own_put(b, RO_COMMIT_REAL, 2); r->a[0] = 0; r->a[1] = rec_obj(cb);
-        r = rec_own_put(b, RO_SIGNAL, 1); r->a[0] = rec_obj(g_snap_ev); r->a[1] = v;
-        r = rec_own_put(b, RO_NOTE, 0); r->a[0] = (uint64_t)(uintptr_t)&g_snap_cmt; r->a[1] = v;
-        rec_own_push(b);
-    } else {
-        pthread_mutex_lock(&g_res_mu); [g_q4 commit:&cb count:1]; [g_q4 signalEvent:g_snap_ev value:v]; pthread_mutex_unlock(&g_res_mu);
-        atomic_store(&g_snap_cmt, v);
-    }
-    g_snap[k].ev = v;
-    return g_snap[k].serial;
+#endif
+    (void)t;
+    return 0;
 }
 static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val) {
     atomic_store(&dm_present_ns, now_ns());
@@ -16479,7 +17196,13 @@ uint64_t mtl_udc_saved_bytes(void) { return g_udc_saved_bytes; }
 int mtl_has_window(void) { return front_metal_layer() != NULL; }
 int mtl_link_active(void) { return link_on(); }
 int mtl_link_stalled(void) { return __atomic_load_n(&g_stall_t0, __ATOMIC_RELAXED) != 0; }   // the display link has gone silent and mtl_present_wait drops frames (see STALL_NS) until it calls back
-void mtl_link_pause(int on) { CAMetalDisplayLink *l = g_link; if (l) l.paused = on != 0; }   // For testing (DM_TEST_BG): imitates the system stopping the display-link callback in the background
+void mtl_link_pause(int on) {
+#if __has_include(<QuartzCore/CAMetalDisplayLink.h>)
+    CAMetalDisplayLink *l = g_link; if (l) l.paused = on != 0;
+#else
+    (void)on;
+#endif
+}   // For testing (DM_TEST_BG): imitates the system stopping the display-link callback in the background
 int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
     if (!mtl_link_active()) return 0;
     // Wait for the display link only when running faster than the display: if a display-link tick has already passed since the previous frame started work (this frame is already behind), start immediately instead of waiting in vain for the next display-link tick --
@@ -16570,7 +17293,7 @@ void mem_census(const char *why) { @autoreleasepool {
     uint64_t n_ret = 0, b_ret = 0, n_named = 0, b_named = 0, n_wait = 0, b_wait = 0, n_none = 0, b_none = 0, n_buf = 0, b_buf = 0;
     enum { NF = 24 }; struct { unsigned long pf; uint64_t n, b; } fm[NF] = {{0}}; int nfm = 0;
     pthread_mutex_lock(&g_res_mu);
-    for (id<MTLAllocation> o in g_res_objects.allObjects) { uint64_t z = o.allocatedSize;
+    for (id o in g_res_objects.allObjects) { uint64_t z = [o conformsToProtocol:@protocol(MTLResource)] ? ((id<MTLResource>)o).allocatedSize : 0;
         if (z <= 65536) { int tx = [(id)o conformsToProtocol:@protocol(MTLTexture)], sh = ((id<MTLResource>)o).storageMode == MTLStorageModeShared; small_n[tx][sh]++; small_b[tx][sh] += z; }
         if (![(id)o conformsToProtocol:@protocol(MTLTexture)]) { n_buf++; b_buf += z; continue; }
         id<MTLTexture> t = (id)o; if (t.parentTexture) continue;

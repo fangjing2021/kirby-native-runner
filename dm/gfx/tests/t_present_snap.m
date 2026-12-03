@@ -71,7 +71,7 @@ static void suspend_case(void) {
     if (!returned) returned = dispatch_semaphore_wait(suspend_done, dispatch_time(DISPATCH_TIME_NOW, 100000000)) == 0;
     CHECK("suspend also waits for snapshot GPU completion", !returned);
     gpu_gate.signaledValue = 1;
-    CHECK("snapshot completes after the GPU gate opens", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    CHECK("snapshot completes after the GPU gate opens", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
     if (!returned) CHECK("suspend finishes after the snapshot", dispatch_semaphore_wait(suspend_done, dispatch_time(DISPATCH_TIME_NOW, 2000000000)) == 0);
     pthread_join(th, NULL); dm_gfx_suspend(0);
 }
@@ -103,7 +103,7 @@ static void pacing_case(void) {
         h_nvnWindowAcquireTexture((NVNwindow *)&win, NULL, &idx);
         h_nvnQueuePresentTexture(&fixture_queue, (NVNwindow *)&win, idx); queue_encoded();
         mtl_present_flush(); snap_commit_wait(g_snap_v);
-        CHECK("reused snapshot completed", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+        CHECK("reused snapshot completed", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
         int slot = (g_snap_next - 1) % g_snap_n; pixels(g_snap[slot].tex, 73 + idx);
     }
 }
@@ -124,30 +124,38 @@ static void pending_copy_case(void) {
 static void snap_present(const tex_t *t) { present_enqueue(t, 1. / 60, NULL, 0); mtl_present_flush(); snap_commit_wait(g_snap_v); }
 // A new presented size replaces the ring slot's texture while a present that sampled the old one may still be queued on the GPU (a gate holds the queue): the old texture stays
 // resident until the slot's next use, which comes only after the replacing copy, and with it everything queued before, has run
+static int snap_has_alloc(id x, int fallback) {
+#if DM_HAVE_RESIDENCY_SDK
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        if (g_snap_res) return [g_snap_res containsAllocation:x];
+    }
+#endif
+    (void)x; return fallback;
+}
 static void resize_case(void) {
     tex_t small = source_n(0, 8), big = source_n(26, 16);
     snap_present(&small); snap_present(&small);
-    CHECK("both ring slots copied", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    CHECK("both ring slots copied", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
     id<MTLTexture> old0 = g_snap[0].tex, old1 = g_snap[1].tex;
     id<MTLSharedEvent> gpu_gate = [g_dev newSharedEvent]; if (!gpu_gate) abort(); [g_q4 waitForEvent:gpu_gate value:1];   // stands for display command buffers still queued
     snap_present(&big);
     CHECK("slot 0 has a texture of the new size", g_snap[0].tex != old0 && g_snap[0].tex.width == 16);
-    CHECK("slot 0's old texture is still resident", [g_snap_res containsAllocation:old0]);
+    CHECK("slot 0's old texture is still resident", snap_has_alloc(old0, 1));
     snap_present(&big);
-    CHECK("slot 1's old texture is still resident", [g_snap_res containsAllocation:old1]);
+    CHECK("slot 1's old texture is still resident", snap_has_alloc(old1, 1));
     uint64_t ticket = present_enqueue(&big, 1. / 60, NULL, 0); mtl_present_flush();
     CHECK("a present while slot 0's copy is queued falls back", ticket != 0);
-    CHECK("the old texture stays resident while the copy is queued", [g_snap_res containsAllocation:old0]);
+    CHECK("the old texture stays resident while the copy is queued", snap_has_alloc(old0, 1));
     gpu_gate.signaledValue = 1;
-    CHECK("the replacing copies complete", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    CHECK("the replacing copies complete", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
     snap_present(&big);
-    CHECK("slot 0's old texture leaves at the slot's next use", ![g_snap_res containsAllocation:old0] && !g_snap[0].old);
-    CHECK("slot 0's new texture is resident", [g_snap_res containsAllocation:g_snap[0].tex]);
-    CHECK("slot 1's old texture waits for its own slot", [g_snap_res containsAllocation:old1]);
-    CHECK("the copy completes", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    CHECK("slot 0's old texture leaves at the slot's next use", !snap_has_alloc(old0, 0) && !g_snap[0].old);
+    CHECK("slot 0's new texture is resident", snap_has_alloc(g_snap[0].tex, 1));
+    CHECK("slot 1's old texture waits for its own slot", snap_has_alloc(old1, 1));
+    CHECK("the copy completes", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
     pixels(g_snap[0].tex, 99);
     snap_present(&big);
-    CHECK("slot 1's old texture leaves at its next use", ![g_snap_res containsAllocation:old1] && !g_snap[1].old);
+    CHECK("slot 1's old texture leaves at its next use", !snap_has_alloc(old1, 0) && !g_snap[1].old);
 }
 typedef struct { win_t *window; int index; dispatch_semaphore_t started, done; } acquire_job;
 static void *acquire_thread(void *arg) { @autoreleasepool {
@@ -192,7 +200,7 @@ static void queued_case(void) {
     CHECK("acquire finishes after event release", returned);
     if (!returned) exit(2); pthread_join(thread, NULL);
     queue_encoded(); mtl_present_flush(); snap_commit_wait(g_snap_v);
-    CHECK("queued source snapshot completes", [g_snap_ev waitUntilSignaledValue:g_snap_v timeoutMS:2000]);
+    CHECK("queued source snapshot completes", dm_ev_wait_ms(g_snap_ev, g_snap_v, 2000));
     CHECK("queued present produced exactly one snapshot", g_snap_v == copies + 1);
     pixels(g_snap[(g_snap_next - 1) % g_snap_n].tex, 73); pixels(original, 73);
     h_nvnWindowFinalize((NVNwindow *)&win); h_nvnQueueFinish(&fixture_queue);

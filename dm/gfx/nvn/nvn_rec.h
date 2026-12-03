@@ -108,22 +108,23 @@ static void rec_note_wait(_Atomic uint64_t *p, uint64_t v) {
 static id g_rx_cb, g_rx_enc;   // the encode thread's real command buffer and open encoder
 static inline void rec_end_with_fence(id enc) {
     if (!enc) return;
-    [(id<MTL4CommandEncoder>)enc barrierAfterStages:MTLStageAll
-                                  beforeQueueStages:MTLStageAll
-                                  visibilityOptions:MTL4VisibilityOptionDevice];
-    [DmCompatArgumentTable notifyEncoderEnded:enc];
-    [(id<MTL4CommandEncoder>)enc endEncoding];
+    if (dm_mtl3_mode()) {
+        dm_compat_bar_after(g_rx_cb, enc);
+        dm_compat_notify_end(enc);
+    } else {
+        dm_mtl4_bar_after(enc, DM_STAGE_ALL, DM_STAGE_ALL, DM_VIS_DEVICE);
+    }
+    [(id<MTLCommandEncoder>)enc endEncoding];
 }
 
 static inline id rec_open_blit(id cb, int wait_fence) {
-    id ne = [(id<MTLCommandBuffer>)cb respondsToSelector:@selector(blitCommandEncoder)]
-            ? [(id<MTLCommandBuffer>)cb blitCommandEncoder]
-            : [(id<MTLCommandBuffer>)cb computeCommandEncoder];
+    id ne = dm_mtl3_mode()
+            ? (id)[(id<MTLCommandBuffer>)cb blitCommandEncoder]
+            : (id)[(id<MTLCommandBuffer>)cb computeCommandEncoder];
     mtl_compat_tag_encoder(ne, cb);
     if (wait_fence) {
-        [(id<MTL4CommandEncoder>)ne barrierAfterQueueStages:MTLStageAll
-                                               beforeStages:MTLStageAll
-                                          visibilityOptions:MTL4VisibilityOptionDevice];
+        if (dm_mtl3_mode()) dm_compat_bar_queue(cb, ne);
+        else dm_mtl4_bar_queue(ne, DM_STAGE_ALL, DM_STAGE_ALL, DM_VIS_DEVICE);
     }
     return ne;
 }
@@ -132,43 +133,55 @@ static inline id rec_open_compute(id cb, int wait_fence) {
     id ne = [(id<MTLCommandBuffer>)cb computeCommandEncoder];
     mtl_compat_tag_encoder(ne, cb);
     if (wait_fence) {
-        [(id<MTL4CommandEncoder>)ne barrierAfterQueueStages:MTLStageAll
-                                               beforeStages:MTLStageAll
-                                          visibilityOptions:MTL4VisibilityOptionDevice];
+        if (dm_mtl3_mode()) dm_compat_bar_queue(cb, ne);
+        else dm_mtl4_bar_queue(ne, DM_STAGE_ALL, DM_STAGE_ALL, DM_VIS_DEVICE);
     }
     return ne;
 }
 
 static inline id rec_ensure_compute(id cb, id cur_enc) {
-    if (cur_enc && ![cur_enc conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
-        rec_end_with_fence(cur_enc);
-        return rec_open_compute(cb, 1);
+    if (dm_mtl3_mode()) {
+        if (cur_enc && ![cur_enc conformsToProtocol:@protocol(MTLComputeCommandEncoder)]) {
+            rec_end_with_fence(cur_enc);
+            return rec_open_compute(cb, 1);
+        }
+        return cur_enc ? cur_enc : rec_open_compute(cb, 1);
     }
-    return cur_enc ? cur_enc : rec_open_compute(cb, 1);
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (cur_enc && ![cur_enc conformsToProtocol:@protocol(MTL4ComputeCommandEncoder)]) {
+            rec_end_with_fence(cur_enc);
+            return rec_open_compute(cb, 1);
+        }
+        return cur_enc ? cur_enc : rec_open_compute(cb, 1);
+    }
+#endif
+    return cur_enc;
 }
 
 static inline id rec_ensure_blit(id cb, id cur_enc) {
-    if (cur_enc && ![cur_enc conformsToProtocol:@protocol(MTLBlitCommandEncoder)]) {
-        rec_end_with_fence(cur_enc);
-        return rec_open_blit(cb, 1);
+    if (dm_mtl3_mode()) {
+        if (cur_enc && ![cur_enc conformsToProtocol:@protocol(MTLBlitCommandEncoder)]) {
+            rec_end_with_fence(cur_enc);
+            return rec_open_blit(cb, 1);
+        }
+        return cur_enc ? cur_enc : rec_open_blit(cb, 1);
     }
-    return cur_enc ? cur_enc : rec_open_blit(cb, 1);
+    return rec_ensure_compute(cb, cur_enc);
 }
+
 static void rec_exec(const rec_t *r) {
     const uint64_t *a = r->a; id e = g_rx_enc;
     switch (r->op) {
     case RO_CB_NEW:
-        g_rx_cb = [g_dev newCommandBuffer];
-        if (g_res && [g_rx_cb respondsToSelector:@selector(useResidencySet:)]) {
-            [g_rx_cb useResidencySet:g_res];
-        }
+        g_rx_cb = dm_cb_new(g_dev, g_q4, g_res);
         break;
-    case RO_CB_BEGIN: [(id<MTL4CommandBuffer>)g_rx_cb beginCommandBufferWithAllocator:rec_id(a[0])]; break;
-    case RO_CB_END: [(id<MTL4CommandBuffer>)g_rx_cb endCommandBuffer]; break;
-    case RO_CB_BLOCK: ((void (^)(id<MTL4CommandBuffer>))rec_id(a[0]))(g_rx_cb); break;
+    case RO_CB_BEGIN: dm_cb_begin(g_rx_cb, rec_id(a[0])); break;
+    case RO_CB_END: dm_cb_end(g_rx_cb); break;
+    case RO_CB_BLOCK: ((void (^)(id))rec_id(a[0]))(g_rx_cb); break;
     case RO_COMMIT: case RO_COMMIT_REAL: {
         if (r->op == RO_COMMIT) ubc_wait(a[2]);   // the uniform shadows this command buffer reads
-        id<MTL4CommandBuffer> buffers[] = {r->op == RO_COMMIT ? g_rx_cb : rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
+        id buffers[] = {r->op == RO_COMMIT ? g_rx_cb : rec_id(a[1])}; id o = rec_id(a[0]);
         pthread_mutex_lock(&g_res_mu);
         if (g_res && g_res_dirty) {
             uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -177,16 +190,15 @@ static void rec_exec(const rec_t *r) {
             g_rs_commits++;
             g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
         }
-        if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
+        dm_q_commit(g_q4, buffers, 1, o);
         pthread_mutex_unlock(&g_res_mu);
         if (r->op == RO_COMMIT) g_rx_cb = nil;
         break; }
-    case RO_SIGNAL: [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; break;
+    case RO_SIGNAL: dm_q_signal(g_q4, rec_id(a[0]), a[1]); break;
     case RO_Q_BLOCK: ((void (^)(void))rec_id(a[0]))(); break;
     case RO_RE_BEGIN:
         if (e) rec_end_with_fence(e);
-        g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])];
-        mtl_compat_tag_encoder(g_rx_enc, g_rx_cb);
+        g_rx_enc = dm_cb_render_encoder(g_rx_cb, rec_id(a[0]));
         break;
     case RO_CE_BEGIN:
         if (e) rec_end_with_fence(e);
@@ -196,79 +208,157 @@ static void rec_exec(const rec_t *r) {
         if (e) rec_end_with_fence(e);
         g_rx_enc = rec_open_blit(g_rx_cb, 0);
         break;
-    case RO_END: [DmCompatArgumentTable notifyEncoderEnded:e]; [(id<MTL4CommandEncoder>)e endEncoding]; g_rx_enc = nil; break;
-    case RO_BAR_QUEUE: [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_AFTER_STAGES: [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_ENCODER: [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_R_TABLE: [(id<MTL4RenderCommandEncoder>)e setArgumentTable:rec_id(a[0]) atStages:a[1]]; break;
-    case RO_R_PSO: [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
-    case RO_R_DSS: [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
-    case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); [(id<MTL4RenderCommandEncoder>)e setViewport:v]; break; }
-    case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; break; }
-    case RO_R_CULL: [(id<MTL4RenderCommandEncoder>)e setCullMode:a[0]]; break;
-    case RO_R_WINDING: [(id<MTL4RenderCommandEncoder>)e setFrontFacingWinding:a[0]]; break;
-    case RO_R_FILL: [(id<MTL4RenderCommandEncoder>)e setTriangleFillMode:a[0]]; break;
-    case RO_R_BIAS: [(id<MTL4RenderCommandEncoder>)e setDepthBias:rec_fv(a[0]) slopeScale:rec_fv(a[1]) clamp:rec_fv(a[2])]; break;
-    case RO_R_CLIP: [(id<MTL4RenderCommandEncoder>)e setDepthClipMode:a[0]]; break;
-    case RO_R_SREF: [(id<MTL4RenderCommandEncoder>)e setStencilReferenceValue:(uint32_t)a[0]]; break;
-    case RO_R_BLEND: [(id<MTL4RenderCommandEncoder>)e setBlendColorRed:rec_fv(a[0]) green:rec_fv(a[1]) blue:rec_fv(a[2]) alpha:rec_fv(a[3])]; break;
-    case RO_R_VIS: [(id<MTL4RenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
-    case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]}; [(id<MTL4RenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
-    case RO_R_DRAW: if (!a[2]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
-    case RO_R_DRAW_INST: if (!a[2] || !a[3]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
-    case RO_R_DRAW_IND: if (!a[1]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
-    case RO_R_DRAW_IDX: if (!a[1] || !a[3] || !a[4] || !a[5]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
-    case RO_R_DRAW_IDX_IND: if (!a[2] || !a[3] || !a[4]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
-    case RO_R_MESH: if (!a[0]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
-    case RO_R_MESH_IND: if (!a[0]) break; [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
-    case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
-    case RO_R_STORE_D: [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
-    case RO_R_STORE_S: [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:a[0]]; break;
+    case RO_END: dm_compat_notify_end(e); [(id<MTLCommandEncoder>)e endEncoding]; g_rx_enc = nil; break;
+    case RO_BAR_QUEUE:
+        if (dm_mtl3_mode()) dm_compat_bar_queue(g_rx_cb, e);
+        else dm_mtl4_bar_queue(e, (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+        break;
+    case RO_BAR_AFTER_STAGES:
+        if (dm_mtl3_mode()) dm_compat_bar_after(g_rx_cb, e);
+        else dm_mtl4_bar_after(e, (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+        break;
+    case RO_BAR_ENCODER:
+        if (dm_mtl3_mode()) dm_compat_bar_encoder(e, (unsigned)a[0], (unsigned)a[1]);
+        else dm_mtl4_bar_encoder(e, (unsigned)a[0], (unsigned)a[1], (unsigned)a[2]);
+        break;
+    case RO_R_TABLE: dm_r_set_table_real(e, rec_id(a[0]), (MTLRenderStages)a[1]); break;
+    case RO_R_PSO: [(id<MTLRenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
+    case RO_R_DSS: [(id<MTLRenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
+    case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); [(id<MTLRenderCommandEncoder>)e setViewport:v]; break; }
+    case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); [(id<MTLRenderCommandEncoder>)e setScissorRect:s]; break; }
+    case RO_R_CULL: [(id<MTLRenderCommandEncoder>)e setCullMode:a[0]]; break;
+    case RO_R_WINDING: [(id<MTLRenderCommandEncoder>)e setFrontFacingWinding:a[0]]; break;
+    case RO_R_FILL: [(id<MTLRenderCommandEncoder>)e setTriangleFillMode:a[0]]; break;
+    case RO_R_BIAS: [(id<MTLRenderCommandEncoder>)e setDepthBias:rec_fv(a[0]) slopeScale:rec_fv(a[1]) clamp:rec_fv(a[2])]; break;
+    case RO_R_CLIP: [(id<MTLRenderCommandEncoder>)e setDepthClipMode:a[0]]; break;
+    case RO_R_SREF: [(id<MTLRenderCommandEncoder>)e setStencilReferenceValue:(uint32_t)a[0]]; break;
+    case RO_R_BLEND: [(id<MTLRenderCommandEncoder>)e setBlendColorRed:rec_fv(a[0]) green:rec_fv(a[1]) blue:rec_fv(a[2]) alpha:rec_fv(a[3])]; break;
+    case RO_R_VIS: [(id<MTLRenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
+    case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]}; [(id<MTLRenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
+    case RO_R_DRAW: if (!a[2]) break; dm_compat_ensure_args(e); [(id<MTLRenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
+    case RO_R_DRAW_INST: if (!a[2] || !a[3]) break; dm_compat_ensure_args(e); [(id<MTLRenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
+    case RO_R_DRAW_IND:
+        if (!a[1]) break;
+        if (dm_mtl3_mode()) { dm_compat_r_draw_ind(e, a[0], a[1]); }
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) { [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; }
+#endif
+        break;
+    case RO_R_DRAW_IDX:
+        if (!a[1] || !a[3] || !a[4] || !a[5]) break;
+        if (dm_mtl3_mode()) { dm_compat_r_draw_idx(e, a[0], a[1], a[2], a[3], a[4], a[5], (NSInteger)a[6], a[7]); }
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) { [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; }
+#endif
+        break;
+    case RO_R_DRAW_IDX_IND:
+        if (!a[2] || !a[3] || !a[4]) break;
+        if (dm_mtl3_mode()) { dm_compat_r_draw_idx_ind(e, a[0], a[1], a[2], a[3], a[4]); }
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) { [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; }
+#endif
+        break;
+    case RO_R_MESH: if (!a[0]) break; dm_compat_ensure_args(e); [(id<MTLRenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
+    case RO_R_MESH_IND:
+        if (!a[0]) break;
+        if (dm_mtl3_mode()) { dm_compat_r_mesh_ind(e, a[0], MTLSizeMake(a[2] ? a[2] : 1, 1, 1), MTLSizeMake(a[1], 1, 1)); }
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) { [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; }
+#endif
+        break;
+    case RO_R_STORE_C: [(id<MTLRenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
+    case RO_R_STORE_D: [(id<MTLRenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
+    case RO_R_STORE_S: [(id<MTLRenderCommandEncoder>)e setStencilStoreAction:a[0]]; break;
     case RO_C_TABLE:
         e = rec_ensure_compute(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
+        dm_c_set_table_real(e, rec_id(a[0])); break;
     case RO_C_PSO:
         e = rec_ensure_compute(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
+        [(id<MTLComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
     case RO_C_DISPATCH:
         e = rec_ensure_compute(g_rx_cb, e); g_rx_enc = e;
-        [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
+        dm_compat_ensure_args(e); [(id<MTLComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
     case RO_C_DISPATCH_IND:
         if (!a[0]) break;
         e = rec_ensure_compute(g_rx_cb, e); g_rx_enc = e;
-        [DmCompatArgumentTable ensureArgsForEncoder:e]; [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
+        if (dm_mtl3_mode()) { dm_compat_c_dispatch_ind(e, a[0], MTLSizeMake(a[1], a[2], a[3])); }
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) { [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; }
+#endif
+        break;
     case RO_C_COPY_BB:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]];
+#endif
+        break;
     case RO_C_COPY_BT:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
-                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])];
+#endif
+        break;
     case RO_C_COPY_BT_OPT:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
-                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
+                               toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12]) options:(MTLBlitOption)a[13]];
+#endif
+        break;
     case RO_C_COPY_TB:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12]];
+#endif
+        break;
     case RO_C_COPY_TB_OPT:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toBuffer:rec_id(a[1]) destinationOffset:a[10] destinationBytesPerRow:a[11] destinationBytesPerImage:a[12] options:(MTLBlitOption)a[13]];
+#endif
+        break;
     case RO_C_COPY_TT:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
-                               toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                               toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])];
+#endif
+        break;
     case RO_C_FILL:
         e = rec_ensure_blit(g_rx_cb, e); g_rx_enc = e;
-        [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
-    case RO_T_ADDR: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] ? a[1] : mtl_dummy_buf_gpu() atIndex:a[2]]; break;
-    case RO_T_TEX: [(id<MTL4ArgumentTable>)rec_id(a[0]) setTexture:(MTLResourceID){a[1] ? a[1] : mtl_dummy_tex_rid(MTLTextureType2D, NVN_DPF_FLOAT)} atIndex:a[2]]; break;
-    case RO_T_SAMP: [(id<MTL4ArgumentTable>)rec_id(a[0]) setSamplerState:(MTLResourceID){a[1] ? a[1] : mtl_dummy_samp().gpuResourceID._impl} atIndex:a[2]]; break;
-    case RO_LABEL: [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
-    case RO_R_TS: [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]]; break;
-    case RO_C_TS: [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:a[1] intoHeap:rec_id(a[0]) atIndex:a[2]]; break;
+        if (dm_mtl3_mode()) [(id<MTLBlitCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]];
+#if DM_HAVE_MTL4_SDK
+        else if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]];
+#endif
+        break;
+    case RO_T_ADDR: dm_tbl_set_addr_real(rec_id(a[0]), a[1] ? a[1] : mtl_dummy_buf_gpu(), a[2]); break;
+    case RO_T_TEX: dm_tbl_set_tex_real(rec_id(a[0]), a[1] ? a[1] : mtl_dummy_tex_rid(MTLTextureType2D, NVN_DPF_FLOAT), a[2]); break;
+    case RO_T_SAMP: dm_tbl_set_samp_real(rec_id(a[0]), a[1] ? a[1] : mtl_dummy_samp().gpuResourceID._impl, a[2]); break;
+    case RO_LABEL: [(id<MTLCommandEncoder>)e setLabel:rec_id(a[0])]; break;
+    case RO_R_TS:
+#if DM_HAVE_MTL4_SDK
+        if (!dm_mtl3_mode()) { if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:(MTL4TimestampGranularity)a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]]; }
+#endif
+        break;
+    case RO_C_TS:
+#if DM_HAVE_MTL4_SDK
+        if (!dm_mtl3_mode()) { if (@available(iOS 26.0, macOS 26.0, *)) [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:(MTL4TimestampGranularity)a[1] intoHeap:rec_id(a[0]) atIndex:a[2]]; }
+#endif
+        break;
     case RO_NOTE: { _Atomic uint64_t *p = (_Atomic uint64_t *)(uintptr_t)a[0]; pthread_mutex_lock(&g_note_mu); if (a[1] > atomic_load(p)) atomic_store(p, a[1]); pthread_cond_broadcast(&g_note_cv); pthread_mutex_unlock(&g_note_mu); break; }
     default: MDIE("deferred encoding: unknown record %u", r->op);
     }
@@ -350,14 +440,53 @@ static inline void rec_table_op(uint32_t op, id t, uint64_t v, NSUInteger i) { r
 @end
 static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable class]] ? ((DmRecTable *)t)->real : t; }
 
+static inline unsigned rec_mtl_to_dm_stages(NSUInteger s) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (s == MTLStageAll) return DM_STAGE_ALL;
+        unsigned m = 0;
+        if (s & MTLStageVertex) m |= DM_STAGE_VERTEX;
+        if (s & MTLStageMesh) m |= DM_STAGE_MESH;
+        if (s & MTLStageFragment) m |= DM_STAGE_FRAGMENT;
+        if (s & MTLStageDispatch) m |= DM_STAGE_DISPATCH;
+        if (s & MTLStageBlit) m |= DM_STAGE_BLIT;
+        return m;
+    }
+#endif
+    return (unsigned)s;
+}
+
+static inline unsigned rec_mtl4_to_dm_vis(NSUInteger v) {
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        unsigned m = 0;
+        if (v & MTL4VisibilityOptionDevice) m |= DM_VIS_DEVICE;
+        if (v & MTL4VisibilityOptionResourceAlias) m |= DM_VIS_ALIAS;
+        return m;
+    }
+#endif
+    return (unsigned)v;
+}
+
 @interface DmRecEnc : NSObject @end
 @implementation DmRecEnc
-- (BOOL)conformsToProtocol:(Protocol *)p { return p == @protocol(MTLBlitCommandEncoder) || p == @protocol(MTL4CommandEncoder) || p == @protocol(MTL4RenderCommandEncoder) || p == @protocol(MTL4ComputeCommandEncoder) || [super conformsToProtocol:p]; }
+- (BOOL)conformsToProtocol:(Protocol *)p {
+    if (p == @protocol(MTLCommandEncoder) || p == @protocol(MTLRenderCommandEncoder) || p == @protocol(MTLComputeCommandEncoder) || p == @protocol(MTLBlitCommandEncoder)) return YES;
+#if DM_HAVE_MTL4_SDK
+    if (@available(iOS 26.0, macOS 26.0, *)) {
+        if (p == @protocol(MTL4CommandEncoder) || p == @protocol(MTL4RenderCommandEncoder) || p == @protocol(MTL4ComputeCommandEncoder)) return YES;
+    }
+#endif
+    return [super conformsToProtocol:p];
+}
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 - (void)endEncoding { rec_put(RO_END, 0); }
-- (void)barrierAfterQueueStages:(MTLStages)a beforeStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_QUEUE, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
-- (void)barrierAfterStages:(MTLStages)a beforeQueueStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_AFTER_STAGES, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
-- (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
+- (void)dmBarrierAfterQueueStages:(unsigned)a beforeStages:(unsigned)b visibilityOptions:(unsigned)v { rec_t *r = rec_put(RO_BAR_QUEUE, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
+- (void)dmBarrierAfterStages:(unsigned)a beforeQueueStages:(unsigned)b visibilityOptions:(unsigned)v { rec_t *r = rec_put(RO_BAR_AFTER_STAGES, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
+- (void)dmBarrierAfterEncoderStages:(unsigned)a beforeEncoderStages:(unsigned)b visibilityOptions:(unsigned)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
+- (void)barrierAfterQueueStages:(NSUInteger)a beforeStages:(NSUInteger)b visibilityOptions:(NSUInteger)v { [self dmBarrierAfterQueueStages:rec_mtl_to_dm_stages(a) beforeStages:rec_mtl_to_dm_stages(b) visibilityOptions:rec_mtl4_to_dm_vis(v)]; }
+- (void)barrierAfterStages:(NSUInteger)a beforeQueueStages:(NSUInteger)b visibilityOptions:(NSUInteger)v { [self dmBarrierAfterStages:rec_mtl_to_dm_stages(a) beforeQueueStages:rec_mtl_to_dm_stages(b) visibilityOptions:rec_mtl4_to_dm_vis(v)]; }
+- (void)barrierAfterEncoderStages:(NSUInteger)a beforeEncoderStages:(NSUInteger)b visibilityOptions:(NSUInteger)v { [self dmBarrierAfterEncoderStages:rec_mtl_to_dm_stages(a) beforeEncoderStages:rec_mtl_to_dm_stages(b) visibilityOptions:rec_mtl4_to_dm_vis(v)]; }
 // Render
 - (void)setArgumentTable:(id)t atStages:(MTLRenderStages)s { id x = rec_table_real(t); int keep = x != t; rec_t *r = rec_put(RO_R_TABLE, !keep); r->a[0] = keep ? (uint64_t)(uintptr_t)(__bridge void *)x : rec_obj(x); r->a[1] = s; }
 - (void)setRenderPipelineState:(id)p { rec_t *r = rec_put(RO_R_PSO, 1); r->a[0] = rec_obj(p); }
@@ -382,11 +511,11 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len indirectBuffer:(uint64_t)ind {
     rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; }
 - (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = m.width; r->a[2] = o.width; }
-- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; }
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(uint64_t)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; }
 - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_STORE_C, 0); r->a[0] = a; r->a[1] = i; }
 - (void)setDepthStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_D, 0)->a[0] = a; }
 - (void)setStencilStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_S, 0)->a[0] = a; }
-// Compute and copies (Metal 4 copies are on the compute encoder)
+// Compute and copies (Metal 4 copies are on the compute encoder; Metal 3 separates blit and compute encoders)
 - (void)setArgumentTable:(id)t { id x = rec_table_real(t); int keep = x != t; rec_t *r = rec_put(RO_C_TABLE, !keep); r->a[0] = keep ? (uint64_t)(uintptr_t)(__bridge void *)x : rec_obj(x); }
 - (void)setComputePipelineState:(id)p { rec_t *r = rec_put(RO_C_PSO, 1); r->a[0] = rec_obj(p); }
 - (void)dispatchThreadgroups:(MTLSize)n threadsPerThreadgroup:(MTLSize)t { rec_t *r = rec_put(RO_C_DISPATCH, 0); r->a[0] = n.width; r->a[1] = n.height; r->a[2] = n.depth; r->a[3] = t.width; r->a[4] = t.height; r->a[5] = t.depth; }
@@ -413,8 +542,8 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (void)fillBuffer:(id)b range:(NSRange)rg value:(uint8_t)v { rec_t *r = rec_put(RO_C_FILL, 1); r->a[0] = rec_obj(b); r->a[1] = rg.location; r->a[2] = rg.length; r->a[3] = v; }
 // Diagnostics: encoder labels (DM_NVN_ENC_LABEL) and timestamps into a counter heap (DM_NVN_GPUPROF); the render form names a stage, the compute form none
 - (void)setLabel:(NSString *)l { rec_put(RO_LABEL, 1)->a[0] = rec_obj(l); }
-- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g afterStage:(MTLRenderStages)st intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = st; r->a[3] = i; }
-- (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)g intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_C_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = i; }
+- (void)writeTimestampWithGranularity:(NSUInteger)g afterStage:(MTLRenderStages)st intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = st; r->a[3] = i; }
+- (void)writeTimestampWithGranularity:(NSUInteger)g intoHeap:(id)h atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_C_TS, 1); r->a[0] = rec_obj(h); r->a[1] = g; r->a[2] = i; }
 @end
 
 @interface DmRecCB : NSObject @end
@@ -424,34 +553,31 @@ static inline id rec_table_real(id t) { return [t isKindOfClass:[DmRecTable clas
 - (void)addResidencySet:(id)s { (void)s; }
 - (void)beginCommandBufferWithAllocator:(id)a { rec_put(RO_CB_BEGIN, 1)->a[0] = rec_obj(a); }
 - (void)endCommandBuffer { rec_put(RO_CB_END, 0); }
-- (id)renderCommandEncoderWithDescriptor:(MTL4RenderPassDescriptor *)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
+- (id)renderCommandEncoderWithDescriptor:(id)d { rec_put(RO_RE_BEGIN, 1)->a[0] = rec_obj([d copy]); return [DmRecEnc new]; }   // copied: the replay may reuse or change the descriptor afterwards
 - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
 - (id)blitCommandEncoder { rec_put(RO_BE_BEGIN, 0); return [DmRecEnc new]; }
 @end
 
+static inline int rec_is_cb(id o) { return [o isKindOfClass:[DmRecCB class]]; }
+static inline int rec_is_enc(id o) { return [o isKindOfClass:[DmRecEnc class]]; }
+
 // The replay's entry points
 static id rec_cb_new(void) {
-    if (!rec_on()) {
-        id cb = [g_dev newCommandBuffer];
-        if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
-            [cb useResidencySet:g_res];
-        }
-        return cb;
-    }
+    if (!rec_on()) return dm_cb_new(g_dev, g_q4, g_res);
     rec_put(RO_CB_NEW, 0);
     return [DmRecCB new];
 }
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders
-static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
-    if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
+static void rec_cb_block(id cb, void (^block)(id)) {
+    if (rec_is_cb(cb)) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
     else block(cb);
 }
 static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait)
-static void rec_commit(id cb, MTL4CommitOptions *o) {
-    if ([cb isKindOfClass:[DmRecCB class]]) { rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(o); r->a[2] = ubc_head(); return; }
+static void rec_commit(id cb, id o) {
+    if (rec_is_cb(cb)) { rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(o); r->a[2] = ubc_head(); return; }
     ubc_wait(ubc_head());
-    id<MTL4CommandBuffer> buffers[] = {cb};
+    id buffers[] = {cb};
     pthread_mutex_lock(&g_res_mu);
     if (g_res && g_res_dirty) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -460,13 +586,13 @@ static void rec_commit(id cb, MTL4CommitOptions *o) {
         g_rs_commits++;
         g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     }
-    if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
+    dm_q_commit(g_q4, buffers, 1, o);
     pthread_mutex_unlock(&g_res_mu);
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
-static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
+static void rec_commit_upload(id cb, id o) {
     if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_COMMIT_REAL, 2); r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); return; }
-    id<MTL4CommandBuffer> buffers[] = {cb};
+    id buffers[] = {cb};
     pthread_mutex_lock(&g_res_mu);
     if (g_res && g_res_dirty) {
         uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -475,10 +601,10 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
         g_rs_commits++;
         g_rs_commit_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
     }
-    if (o) [g_q4 commit:buffers count:1 options:o]; else [g_q4 commit:buffers count:1];
+    dm_q_commit(g_q4, buffers, 1, o);
     pthread_mutex_unlock(&g_res_mu);
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch
 // committed after it and after the command buffers committed before it
 static void rec_queue_block(void (^block)(void)) { if (rec_on() && g_rb_started) rec_put(RO_Q_BLOCK, 1)->a[0] = rec_obj([block copy]); else block(); }
-static void rec_signal(id ev, uint64_t v) { if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; } else [g_q4 signalEvent:ev value:v]; }
+static void rec_signal(id ev, uint64_t v) { if (rec_on() && g_rb_started) { rec_t *r = rec_put(RO_SIGNAL, 1); r->a[0] = rec_obj(ev); r->a[1] = v; } else dm_q_signal(g_q4, ev, v); }
