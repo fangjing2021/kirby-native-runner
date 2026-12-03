@@ -4,30 +4,38 @@ set -euo pipefail
 echo "=== 1. Configure Xcode (26/27+ SDK) ==="
 ls -d /Applications/Xcode*.app 2>/dev/null || true
 XCODE_APP=""
-for pat in "/Applications/Xcode_27"*.app "/Applications/Xcode_26"*.app "/Applications/Xcode.app"; do
-  matches=( $pat )
-  for m in "${matches[@]}"; do
-    if [ -d "$m/Contents/Developer" ]; then
-      XCODE_APP="$m"
-    fi
+if [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
+  XCODE_APP="/Applications/Xcode.app"
+else
+  for pat in "/Applications/Xcode_27"*.app "/Applications/Xcode_26"*.app; do
+    matches=( $pat )
+    for m in "${matches[@]}"; do
+      if [ -d "$m/Contents/Developer" ]; then
+        XCODE_APP="$m"
+      fi
+    done
+    [ -n "$XCODE_APP" ] && break
   done
-  [ -n "$XCODE_APP" ] && break
-done
+fi
 if [ -n "$XCODE_APP" ]; then
   echo "Using Xcode: $XCODE_APP"
   sudo xcode-select -s "$XCODE_APP/Contents/Developer"
 fi
 xcodebuild -version
 sudo xcodebuild -runFirstLaunch || true
-if ! xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then
-  for attempt in 1 2 3 4 5; do
-    echo "Downloading iOS platform (attempt $attempt)..."
-    if sudo xcodebuild -downloadPlatform iOS; then
-      echo "iOS platform download succeeded."
-      break
-    fi
-    sleep 5
-  done
+IOS_PLATFORM_READY=false
+for attempt in 1 2 3 4 5; do
+  echo "Ensuring iOS platform is installed (attempt $attempt)..."
+  if sudo xcodebuild -downloadPlatform iOS; then
+    echo "iOS platform ready."
+    IOS_PLATFORM_READY=true
+    break
+  fi
+  sleep 5
+done
+if [ "$IOS_PLATFORM_READY" = false ]; then
+  echo "::error::Failed to install iOS platform via xcodebuild after 5 attempts." >&2
+  exit 1
 fi
 if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
   for attempt in 1 2 3; do
@@ -41,6 +49,10 @@ if ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
 fi
 xcrun --sdk iphoneos --show-sdk-version
 xcrun -sdk iphoneos metal --version
+xcodebuild -showsdks | grep -E "iOS [0-9]+" || {
+  echo "::error::iOS SDK not recognized by xcodebuild." >&2
+  exit 1
+}
 
 echo "=== 2. Install .NET 10 Runtime ==="
 curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0 || true
