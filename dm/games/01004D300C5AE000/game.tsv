@@ -39,8 +39,8 @@ shader_groups	/gfx/=gfx /ptcl/=ptcl /lyt/=lyt /shader/=shader
 shader_note	Kirby and the Forgotten Land shaders
 
 # ---- Frame rate ----
-# HAL Laboratory engine interval at [main+0xa76728]+0x50; 30 FPS baseline (interval 2)
-fps_target	30
+# HAL Laboratory engine interval at [main+0xa76728]+0x50 (with fixed-mode divisor at +0x14/+0x18); 60 FPS target (interval 1)
+fps_target	60
 fps_max	60
 present_interval	display
 present_snap	off
