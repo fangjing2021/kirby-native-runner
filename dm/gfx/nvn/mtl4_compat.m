@@ -170,7 +170,7 @@ static char kCompatOtKey;
 static char kCompatCtKey;
 
 + (void)ensureArgsForEncoder:(id)encoder {
-    if (!encoder) return;
+    if (!encoder || ![encoder conformsToProtocol:@protocol(MTLCommandEncoder)]) return;
     if ([encoder respondsToSelector:@selector(setVertexTexture:atIndex:)]) {
         DmCompatArgumentTable *vt = objc_getAssociatedObject(encoder, &kCompatVtKey);
         DmCompatArgumentTable *ft = objc_getAssociatedObject(encoder, &kCompatFtKey);
@@ -185,7 +185,7 @@ static char kCompatCtKey;
                 [t applyDirtyToEncoder:encoder];
             }
         }
-    } else {
+    } else if ([encoder respondsToSelector:@selector(setTexture:atIndex:)]) {
         DmCompatArgumentTable *ct = objc_getAssociatedObject(encoder, &kCompatCtKey);
         if (!ct) ct = s_active_ct;
         if (ct && (ct->_encoder != encoder || ct->_dirty_mask || ct->_texture_dirty_mask || ct->_sampler_dirty_mask)) {
@@ -195,7 +195,7 @@ static char kCompatCtKey;
 }
 
 + (void)notifyEncoderEnded:(id)encoder {
-    if (!encoder) return;
+    if (!encoder || ![encoder conformsToProtocol:@protocol(MTLCommandEncoder)]) return;
     os_unfair_lock_lock(&s_tables_lock);
     for (int i = 0; i < s_all_tables_count; i++) {
         DmCompatArgumentTable *t = s_all_tables[i];
