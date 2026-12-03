@@ -15149,12 +15149,14 @@ static void dlss_eval(const p_dlss *c) {
         rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {
             sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo;
             sc.inputContentWidth = iw; sc.inputContentHeight = ih;
+#if defined(__IPHONE_27_0) || defined(__MAC_27_0)
             if (@available(macOS 27.0, iOS 27.0, *)) {   // the rectangles' corners: all at the origin on the game seen, so an older system loses nothing there
                 sc.colorContentOffsetX = (NSUInteger)a.base[DLSS_COLOR][0]; sc.colorContentOffsetY = (NSUInteger)a.base[DLSS_COLOR][1];
                 sc.depthContentOffsetX = (NSUInteger)a.base[DLSS_DEPTH][0]; sc.depthContentOffsetY = (NSUInteger)a.base[DLSS_DEPTH][1];
                 sc.motionContentOffsetX = (NSUInteger)a.base[DLSS_MOTION][0]; sc.motionContentOffsetY = (NSUInteger)a.base[DLSS_MOTION][1];
                 sc.outputOffsetX = (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = (NSUInteger)a.base[DLSS_OUTPUT][1];
             }
+#endif
             sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
             sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
             sc.preExposure = a.pre_exposure;
@@ -16447,9 +16449,9 @@ static int present_encode_m4_slot(id cb, id<MTLTexture> src, id<MTLTexture> dst,
     if (@available(iOS 26.0, macOS 26.0, *)) {
         if (!g_mtl3) {
             [(id<MTL4RenderCommandEncoder>)en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
-            [g_present_args setTexture:tex.gpuResourceID atIndex:0];
-            [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
-            [g_present_args setAddress:uvb.gpuAddress atIndex:0];
+            [(id<MTL4ArgumentTable>)g_present_args setTexture:tex.gpuResourceID atIndex:0];
+            [(id<MTL4ArgumentTable>)g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+            [(id<MTL4ArgumentTable>)g_present_args setAddress:uvb.gpuAddress atIndex:0];
         }
     }
 #endif
@@ -16659,7 +16661,7 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
     } else {
 #if DM_HAVE_MTL4_SDK
         if (@available(iOS 26.0, macOS 26.0, *)) {
-            [g_present_alloc4[alloc_i] reset];
+            [(id<MTL4CommandAllocator>)g_present_alloc4[alloc_i] reset];
             [g_q4 waitForDrawable:dr];
             id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
             if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
@@ -17081,14 +17083,14 @@ static uint64_t snap_take(const tex_t *t) {
             serial_put(g_snap[k].serial, dst); g_snap[k].tex = dst;
             MLOG("present snapshots: ring slot %d %lux%lu format %lu", k, (unsigned long)dst.width, (unsigned long)dst.height, (unsigned long)dst.pixelFormat);
         }
-        [g_snap_alloc[k] reset];
+        [(id<MTL4CommandAllocator>)g_snap_alloc[k] reset];
         id<MTL4CommandBuffer> cb = [g_dev newCommandBuffer];
         if (g_res && [cb respondsToSelector:@selector(useResidencySet:)]) {
             [(id<MTLCommandBuffer>)cb useResidencySet:g_res];
         }
         g_snap_cb[k] = cb;
         [cb beginCommandBufferWithAllocator:g_snap_alloc[k]];
-        id ce = [cb respondsToSelector:@selector(blitCommandEncoder)] ? [cb blitCommandEncoder] : [cb computeCommandEncoder];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];   // after the frame's work and the slot's last blit to the screen
         [ce copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(src.width, src.height, 1) toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // the game's next writes to its texture come after the copy
