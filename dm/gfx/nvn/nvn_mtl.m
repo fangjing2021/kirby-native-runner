@@ -16679,12 +16679,16 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
                 CFTimeInterval tt = d.presentedTime;
                 g_pres[pn % PRING] = (pres_ent){pn, tt > 0 ? tt : -1};
             }];
+            BOOL cb_presented = NO;
             if (!supplied && target_ts > 0 && [cb respondsToSelector:@selector(presentDrawable:atTime:)]) {
                 [(id<MTLCommandBuffer>)cb presentDrawable:dr atTime:target_ts];
+                cb_presented = YES;
             } else if (!supplied && [cb respondsToSelector:@selector(presentDrawable:afterMinimumDuration:)] && period > 0) {
                 [(id<MTLCommandBuffer>)cb presentDrawable:dr afterMinimumDuration:period];
+                cb_presented = YES;
             } else if ([cb respondsToSelector:@selector(presentDrawable:)]) {
                 [(id<MTLCommandBuffer>)cb presentDrawable:dr];
+                cb_presented = YES;
             }
 #endif
             MTL4CommitOptions *o = [MTL4CommitOptions new];
@@ -16699,6 +16703,14 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
             g_pq_inflight++;
             pthread_mutex_unlock(&g_pq_mu);
             [g_q4 commit:buffers count:1 options:o];
+#if TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR
+            [g_q4 signalDrawable:dr];
+            if (!cb_presented) {
+                if (!supplied && target_ts > 0 && [dr respondsToSelector:@selector(presentAtTime:)]) [dr presentAtTime:target_ts];
+                else if (!supplied && period > 0 && [dr respondsToSelector:@selector(presentAfterMinimumDuration:)]) [dr presentAfterMinimumDuration:period];
+                else [dr present];
+            }
+#endif
         }
 #endif
     }
@@ -16720,7 +16732,9 @@ static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t t
 #if DM_HAVE_MTL4_SDK
     if (!g_mtl3) {
         if (@available(iOS 26.0, macOS 26.0, *)) {
+#if !(TARGET_OS_IPHONE && !TARGET_OS_SIMULATOR)
             [g_q4 signalDrawable:dr];
+#endif
         }
     }
 #endif
