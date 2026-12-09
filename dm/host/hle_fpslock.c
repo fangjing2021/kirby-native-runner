@@ -402,21 +402,21 @@ void dm_fps_lock_tick(void) {
     pthread_mutex_unlock(&g_tick_mu);
 }
 
-// Kirby and the Forgotten Land 1.1.0 (a6ce40dc3aedb1becacd2f1ff4515307): HAL's AppSystem and graphics-queue handoff loops poll cross-thread readiness
-// with SleepThread(10,000,000 ns = 10.0 ms) at five sites sized for Switch's 33.33 ms (30 FPS) frame budget. In 3D stages (~8.5 ms GPU), hitting 1-2 of
-// those 10 ms sleeps overshoots the 16.67 ms 60 FPS deadline to 27.8-36.2 ms (27.6-35.9 FPS) while leaving CPU 73% idle. When unlocked to >= 60 FPS,
-// clamp only those five exact return addresses to 250,000 ns (250 us: still >= 20 us, so hle_thread.c performs a real kernel timed sleep and hand_leave,
-// never touching the 10 us ldaxrb/stlxrb spinlock backoffs).
+// Kirby and the Forgotten Land 1.1.0 / 1.0.0: HAL's SceneManager (0x5465c0 / 0x546668) and AppSystem frame-handoff loops (0x533eec / 0x534368 / 0x534464)
+// poll cross-thread readiness with SleepThread(10,000,000 ns = 10.0 ms), sized for Switch's 33.33 ms (30 FPS) frame budget. Note: sdk's rewritten SVC 0x0B
+// gate (sdk+0xdafc7c) enters via bl from a frameless leaf wrapper, overwriting regs[30] with sdk+0xdafc7c rather than the main caller offset. Every 10.0 ms
+// SleepThread in Kirby is a polling backoff (spinlocks use 10 us, background polls 200 ms, condvars svc 0x1C), so clamping ns == 10,000,000 -> 250,000 ns
+// (250 us: still >= 20 us, performing a real kernel timed sleep and hand_leave) eliminates the 10-20 ms oversleep without touching 10 us spinlock backoffs.
 static pthread_once_t g_hal_sleep_once = PTHREAD_ONCE_INIT;
-static uint64_t g_hal_sleep_base;
 static int g_hal_sleep_clamp_on;
 static void hal_sleep_init(void) {
     const char *e = getenv("DM_FPS_TARGET");
     int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     if (t < 60) return;
     for (int i = 0; i < g_nmod; i++) {
-        if (!strcmp(g_mod[i].name, "main") && !strcmp(g_mod[i].build_id, "a6ce40dc3aedb1becacd2f1ff4515307")) {
-            g_hal_sleep_base = (uint64_t)(uintptr_t)g_mod[i].base;
+        if (!strcmp(g_mod[i].name, "main") &&
+            (!strcmp(g_mod[i].build_id, "a6ce40dc3aedb1becacd2f1ff4515307") ||
+             !strcmp(g_mod[i].build_id, "d9ba7db72ffafecd07f5f5535dec0573"))) {
             g_hal_sleep_clamp_on = 1;
             break;
         }
@@ -425,16 +425,12 @@ static void hal_sleep_init(void) {
 int64_t dm_fps_sleep_clamp_ns(int64_t ns, uint64_t lr) {
     if (ns != 10000000) return ns;
     if (g_nmod > 0) pthread_once(&g_hal_sleep_once, hal_sleep_init);
-    if (!g_hal_sleep_clamp_on || lr < g_hal_sleep_base) return ns;
-    uint64_t off = lr - g_hal_sleep_base;
-    if (off == 0x533ef0 || off == 0x53436c || off == 0x534468 || off == 0x5465c4 || off == 0x54666c) {
-        if (off == 0x533ef0) dm_fps_lock_tick();   // restore +0x50/+0x14/+0x2c before the main loop reaches the 0x533cd0 vsync limiter
-        static int logged;
-        if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
-            LOG("main: HAL 10 ms frame-handoff sleep clamped to 250 us for 60 fps (first hit main+%#llx)", (unsigned long long)off);
-        return 250000;
-    }
-    return ns;
+    if (!g_hal_sleep_clamp_on) return ns;
+    dm_fps_lock_tick();   // keep +0x50/+0x14/+0x2c locked to 1 vsync before the main loop reaches the 0x533cd0 limiter
+    static int logged;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))
+        LOG("main: HAL 10 ms frame-handoff sleep clamped to 250 us for 60 fps (first hit lr=%#llx)", (unsigned long long)lr);
+    return 250000;
 }
 
 // The Mac's DM_CTL "cvarf <main offset> <value>" (hle_hid.c), for trying an Unreal console variable while the game runs: the TAutoConsoleVariable at main+offset holds at +0x10

@@ -180,6 +180,7 @@ static void check(int which) {
         assert(*unity == 60 && writes == 1);
         dm_fps_lock_tick(); assert(writes == 1);
         *unity = 30; dm_fps_lock_tick(); assert(*unity == 60 && writes == 2);
+        assert(dm_fps_sleep_clamp_ns(10000000, 0x200dafc7cull) == 10000000);
     } else if (which == 1) assert(*unity == 30 && writes == 1);
     else if (which >= 2 && which <= 5) {
         assert(writes == 0);
@@ -212,23 +213,17 @@ static void check(int which) {
         assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
     }
     else if (which == 30) {
-        uint64_t b = (uint64_t)(uintptr_t)base;
         assert(*sync == 1 && *(int32_t *)(object + 0x2c) == 1 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 4);
         ((int32_t *)f)[0] = 2; ((int32_t *)f)[1] = 2;
         dm_fps_lock_tick();
         assert(((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 6);
         *sync = 2;
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x533ef0) == 250000 && *sync == 1 && writes == 7);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x53436c) == 250000);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x534468) == 250000);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x5465c4) == 250000);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x54666c) == 250000);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x3bf3c0) == 10000000);
-        assert(dm_fps_sleep_clamp_ns(5000000, b + 0x533ef0) == 5000000);
+        assert(dm_fps_sleep_clamp_ns(10000000, 0x200dafc7cull) == 250000 && *sync == 1 && writes == 7);
+        assert(dm_fps_sleep_clamp_ns(10000, 0x200dafc7cull) == 10000);
+        assert(dm_fps_sleep_clamp_ns(200000000, 0x200dafc7cull) == 200000000);
     } else if (which == 31) {
-        uint64_t b = (uint64_t)(uintptr_t)base;
         assert(*sync == 2 && *(int32_t *)(object + 0x2c) == 2 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 0);
-        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x533ef0) == 10000000);
+        assert(dm_fps_sleep_clamp_ns(10000000, 0x200dafc7cull) == 10000000);
     }
     else assert(sync[0] == 2 && sync[1] == 2 && writes == 0);
     munmap(base, len);
