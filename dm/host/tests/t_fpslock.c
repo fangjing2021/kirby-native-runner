@@ -121,6 +121,7 @@ static void check(int which) {
         strcpy(g_mod[0].build_id, "a6ce40dc3aedb1becacd2f1ff4515307");
         *(uintptr_t *)(base + 0xa76728) = (uintptr_t)object;
         sync = (int32_t *)(object + 0x50); *sync = 2;
+        *(int32_t *)(object + 0x2c) = 2;
         f = (float *)(object + 0x14);
         ((int32_t *)f)[0] = which == 30 ? 2 : 1;
         ((int32_t *)f)[1] = which == 30 ? 2 : 1;
@@ -211,11 +212,24 @@ static void check(int which) {
         assert(sync[0] == 1 && sync[1] == 1 && writes == 2);
     }
     else if (which == 30) {
-        assert(*sync == 1 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 3);
+        uint64_t b = (uint64_t)(uintptr_t)base;
+        assert(*sync == 1 && *(int32_t *)(object + 0x2c) == 1 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 4);
         ((int32_t *)f)[0] = 2; ((int32_t *)f)[1] = 2;
         dm_fps_lock_tick();
-        assert(((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 5);
-    } else if (which == 31) assert(*sync == 2 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 0);
+        assert(((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 6);
+        *sync = 2;
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x533ef0) == 250000 && *sync == 1 && writes == 7);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x53436c) == 250000);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x534468) == 250000);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x5465c4) == 250000);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x54666c) == 250000);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x3bf3c0) == 10000000);
+        assert(dm_fps_sleep_clamp_ns(5000000, b + 0x533ef0) == 5000000);
+    } else if (which == 31) {
+        uint64_t b = (uint64_t)(uintptr_t)base;
+        assert(*sync == 2 && *(int32_t *)(object + 0x2c) == 2 && ((int32_t *)f)[0] == 1 && ((int32_t *)f)[1] == 1 && writes == 0);
+        assert(dm_fps_sleep_clamp_ns(10000000, b + 0x533ef0) == 10000000);
+    }
     else assert(sync[0] == 2 && sync[1] == 2 && writes == 0);
     munmap(base, len);
 }

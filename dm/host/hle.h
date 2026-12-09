@@ -70,3 +70,5 @@ int dm_movie_playing(void);   // hle_movie.c: a video decoder of the SDK's movie
 void dm_audio_suspend(int on);
 uint64_t dm_audio_render_calls(void);   // Cumulative sound card callback count (the silent sink is not counted)
 void dm_audio_reset(void);   // iOS media services reset: recreate the AudioUnits (hle_audio.c)
+int64_t dm_fps_sleep_clamp_ns(int64_t ns, uint64_t lr);   // hle_fpslock.c: clamp 30-fps frame-handoff polling sleeps when unlocked to 60 fps
+
